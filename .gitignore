@@ -1,0 +1,59 @@
+# ===== 构建 / 打包产物（约 100 GB，不入库）=====
+/build*/
+/dist*/
+*.exe
+*.spec
+*.pyc
+*.pyo
+__pycache__/
+/.codex-finalizer/
+
+# ===== 临时目录、Agent 审计缓存、运行日志 =====
+/temp/
+/temp_*/
+/tmp/
+/tmp_*/
+/tcr_agent_audit_*/
+/tcr_e2e_*/
+/pool_merge_*/
+/temp_*.png
+/temp_*
+/tmp_*
+/*.err
+
+# ===== 大体积数据 / 生成物（单文件超 GitHub 100 MB 限制）=====
+/data/inventory/*.sqlite*
+/data/inventory/*.sqlite-journal
+/data/inventory/*.bak
+/data/inventory/tcr_pmhc_all_records*.csv
+/data/extracted/
+/data/raw/
+/data/logs/
+/output/
+/docx_render_opening/
+/ppt_methodology_build/
+/ppt_methodology_output/
+/ppt_preview/
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+
+# ===== 本仓库只跟踪源码与工程说明，其余资料一律不入库 =====
+# 例外：README.md 与 skills/ 下的技能定义属于工程文件
+*.md
+!README.md
+!skills/**/*.md
+*.txt
+*.csv
+*.json
+*.docx
+*.pptx
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.xlsx
+*.joblib
+*.sqlite*
+*.bak

@@ -213,6 +213,7 @@ from agent_backend import (  # noqa: E402
     load_ccswitch_profile,
     normalize_openai_base_url,
     normalize_reasoning_effort,
+    provider_configuration_preset,
     default_model_for_provider,
     save_score_proposal,
     save_review,
@@ -486,6 +487,12 @@ class Worker(QThread):
         self.control_callbacks = bool(kwargs.pop("_control_callbacks", False))
         self.pause_event = threading.Event()
         self.cancel_event = threading.Event()
+        # ``request_cancel`` is cooperative: the UI can enter a stopping
+        # state immediately, but this worker remains alive until the backend
+        # call has actually returned.  That prevents a late provider response
+        # from racing a newly started task.
+        self._backend_call_started = threading.Event()
+        self._backend_call_finished = threading.Event()
         self.kwargs = kwargs
 
     def request_pause(self):
@@ -494,6 +501,10 @@ class Worker(QThread):
     def request_cancel(self):
         self.cancel_event.set()
         self.requestInterruption()
+
+    def backend_call_running(self) -> bool:
+        """Return whether the wrapped backend invocation is still active."""
+        return self._backend_call_started.is_set() and not self._backend_call_finished.is_set()
 
     def clear_pause(self):
         self.pause_event.clear()
@@ -514,22 +525,26 @@ class Worker(QThread):
                 result_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1)
 
                 def invoke():
+                    self._backend_call_started.set()
                     try:
                         result_queue.put(("ok", self.fn(*self.args, **kwargs)))
                     except BaseException as exc:
                         result_queue.put(("error", exc))
+                    finally:
+                        self._backend_call_finished.set()
 
                 threading.Thread(target=invoke, daemon=True, name="tcr-worker-call").start()
                 while True:
                     try:
                         status, value = result_queue.get(timeout=0.05)
                     except queue.Empty:
-                        if self.cancel_event.is_set():
-                            self.failed.emit("用户请求停止：已结束当前后台任务，未完成结果不会写入正式数据库。")
-                            return
+                        # Do not emit a terminal signal here.  The provider
+                        # may still be returning a late response, and the
+                        # page must stay blocked from starting another task
+                        # until this invocation has released its resources.
                         continue
                     if self.cancel_event.is_set():
-                        self.failed.emit("用户请求停止：已结束当前后台任务，未完成结果不会写入正式数据库。")
+                        self.failed.emit("用户请求停止：后台调用已结束，未完成结果不会写入正式数据库。")
                     elif status == "ok":
                         self.completed.emit(value)
                     else:
@@ -1333,6 +1348,13 @@ class AgentPage(QWidget):
         protocol_index = self.protocol.findData(saved_protocol)
         self.protocol.setCurrentIndex(protocol_index if protocol_index >= 0 else 0)
         self.protocol.setToolTip("中转服务只支持聊天接口时选择 Chat Completions；不确定时使用自动。")
+        self.configuration_preset = QComboBox()
+        self.configuration_preset.addItem("手动配置", "")
+        self.configuration_preset.addItem("稳定抽取：Chat Completions + 高", "stable_extraction")
+        self.configuration_preset.addItem("兼容中转：Chat Completions + 无推理", "compatible_relay")
+        self.configuration_preset.addItem("高质量分析：Responses + 高", "high_quality")
+        self.configuration_preset.setProperty("translate_items", True)
+        self.configuration_preset.setToolTip("应用已定义的协议和推理档组合；应用后仍可手动调整。")
         self.base_url = QLineEdit(str(self.settings.value("agent/base_url", os.getenv("OPENAI_BASE_URL", "https://codebestie.org"))))
         self.base_url.setPlaceholderText("例如：https://codebestie.org 或 https://api.example.com/v1")
         self.api_key = QLineEdit()
@@ -1360,6 +1382,7 @@ class AgentPage(QWidget):
         self.reasoning_effort.currentIndexChanged.connect(self.update_chat_status)
         self.execution_mode.currentIndexChanged.connect(self.save_preferences)
         self.protocol.currentIndexChanged.connect(self.save_preferences)
+        self.configuration_preset.currentIndexChanged.connect(self.apply_configuration_preset)
         self.base_url.textChanged.connect(self.save_preferences)
         self.scope = QPlainTextEdit()
         self.scope.setPlaceholderText("输入问题或任务，例如：找出这个肽的所有来源冲突并给出审核建议")
@@ -1373,6 +1396,7 @@ class AgentPage(QWidget):
         form.addRow("服务提供方", self.provider)
         form.addRow("模型", self.model)
         form.addRow("思考强度", self.reasoning_effort)
+        form.addRow("配置预设", self.configuration_preset)
         protocol_row = QHBoxLayout()
         protocol_row.addWidget(self.protocol, 1)
         self.models_button = button("读取可用模型", self.load_models)
@@ -2977,7 +3001,26 @@ class AgentPage(QWidget):
     def update_chat_status(self, *_args):
         model = self.model.currentText().strip() or "未选择模型"
         effort = self.reasoning_effort.currentData() or "auto"
-        self.chat_status.setText(f"{self.provider.currentText()} · {model} · {effort}")
+        protocol = self.protocol.currentData() or "auto"
+        self.chat_status.setText(f"{self.provider.currentText()} · {model} · {protocol} · {effort}")
+
+    def apply_configuration_preset(self, *_args):
+        name = str(self.configuration_preset.currentData() or "").strip()
+        if not name:
+            return
+        try:
+            preset = provider_configuration_preset(name)
+        except KeyError:
+            return
+        protocol_index = self.protocol.findData(preset["protocol"])
+        effort_index = self.reasoning_effort.findData(preset["reasoning_effort"])
+        if protocol_index >= 0:
+            self.protocol.setCurrentIndex(protocol_index)
+        if effort_index >= 0:
+            self.reasoning_effort.setCurrentIndex(effort_index)
+        self.save_preferences()
+        self.update_chat_status()
+        self.window.statusBar().showMessage(f"已应用配置预设：{name}")
 
     def toggle_advanced_tasks(self, enabled):
         self.task_label.setVisible(enabled)

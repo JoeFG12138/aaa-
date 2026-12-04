@@ -286,8 +286,9 @@ class AgentRuntime:
         # the provider lifecycle inside the Harness instead of configuring a
         # separate one-shot provider in the backend.
         if hasattr(provider, "set_request_timeout") and "request_timeout_seconds" in config:
-            # ``0`` is intentional in document mode: no local wall-clock
-            # deadline, with pause/cancel callbacks as the interruption path.
+            # An explicit ``0`` remains supported for gateways that require
+            # unlimited generation; the document workflow supplies a finite
+            # default when the setting is absent.
             provider.set_request_timeout(float(config["request_timeout_seconds"]))
         if hasattr(provider, "set_output_token_limit") and config.get("output_token_limit"):
             provider.set_output_token_limit(int(config["output_token_limit"]))
@@ -299,9 +300,9 @@ class AgentRuntime:
             "agent_runtime", mode, provider_name, model, instruction,
             conversation_id=conversation_id, skill_id=skill_id, phase="intent",
         )
-        # Keep a lightweight, non-durable request heartbeat. A compatible
-        # relay can spend a long time generating without returning tokens, so
-        # the UI needs an explicit signal that the provider request is alive.
+        # Keep running heartbeats lightweight. Terminal request events retain
+        # trace metadata so a later 524/429 can be diagnosed without storing
+        # the prompt or evidence text.
         request_state = {"item_id": f"model-request-{run_id}", "tool_round": 0}
         if hasattr(provider, "set_request_callback"):
             def _on_request_heartbeat(payload: dict[str, Any], *, _run_id=run_id):
@@ -320,13 +321,19 @@ class AgentRuntime:
                     "已暂停服务商请求" if status == "paused" else
                     "模型请求仍在执行"
                 )
+                trace_fields = {
+                    key: payload[key] for key in (
+                        "request_id", "protocol", "reasoning_effort", "input_chars", "attempt",
+                    ) if key in payload
+                }
                 from agent_backend import _emit_agent_event
                 _emit_agent_event(progress_callback, {
                     "stage": "model_request", "event_type": "provider_heartbeat",
                     "title": title, "detail": detail, "status": status,
                     "run_id": _run_id, "item_id": request_state["item_id"],
                     "tool_round": request_state["tool_round"],
-                    "item_kind": "provider_heartbeat", "_ephemeral": True,
+                    "item_kind": "provider_heartbeat", **trace_fields,
+                    "_ephemeral": status == "running",
                 })
             provider.set_request_callback(_on_request_heartbeat)
         fixed_single_turn = (

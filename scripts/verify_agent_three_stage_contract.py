@@ -21,6 +21,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="agent-stage-contract-") as temporary_root:
         (Path(temporary_root) / "data" / "inventory").mkdir(parents=True)
         os.environ["TCR_PMHC_ROOT"] = temporary_root
+        # The backend resolves the SQLite path from TCR_PMHC_DATA_ROOT;
+        # without this the contract test writes a fixture candidate into the
+        # working database.
+        os.environ["TCR_PMHC_DATA_ROOT"] = temporary_root
         sys.path.insert(0, str(ROOT / "gui"))
         import agent_backend as backend
         from peptide_classifier import build_feature_text

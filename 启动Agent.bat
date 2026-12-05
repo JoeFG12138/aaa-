@@ -3,9 +3,9 @@ chcp 65001 >nul
 cd /d "%~dp0"
 rem Code root stays here so the timeout fixes under gui\ are used.
 set "TCR_PMHC_ROOT=%~dp0"
-rem Data root is two levels up: the source checkout with the full DB + CSV.
-rem Derived as a path so this .bat stays pure ASCII (no CJK encoding issues).
-for %%D in ("%~dp0..\..") do set "TCR_PMHC_DATA_ROOT=%%~fD"
+rem This launcher lives at the repository root, which IS the data root
+rem (full DB + CSV under data\). Resolve to this directory, pure ASCII.
+for %%D in ("%~dp0.") do set "TCR_PMHC_DATA_ROOT=%%~fD"
 
 rem Python that has PyQt5 / pandas / openai installed.
 rem Edit the PY= line if your Python lives elsewhere.

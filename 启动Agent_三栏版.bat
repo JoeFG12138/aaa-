@@ -3,8 +3,8 @@ chcp 65001 >nul
 cd /d "%~dp0"
 rem Three-column session layout prototype (v3). Original desktop file untouched.
 set "TCR_PMHC_ROOT=%~dp0"
-rem Data root is two levels up: source checkout with full DB + CSV.
-for %%D in ("%~dp0..\..") do set "TCR_PMHC_DATA_ROOT=%%~fD"
+rem This launcher lives at the repository root, which IS the data root.
+for %%D in ("%~dp0.") do set "TCR_PMHC_DATA_ROOT=%%~fD"
 
 set "PY=D:/anaconda3/python.exe"
 if not exist "%PY%" set "PY=%USERPROFILE%\anaconda3\python.exe"

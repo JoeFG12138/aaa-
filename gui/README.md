@@ -1,12 +1,12 @@
 # 肿瘤肽数据库 GUI 后端
 
-当前推荐使用原生 PyQt5 桌面版，不打开浏览器，也不需要通过 Streamlit CLI 启动。当前共享分发包位于 `dist_share_latest`：
+当前推荐使用原生 PyQt5 桌面版，不打开浏览器，也不需要通过 Streamlit CLI 启动。正式入口已同步到最新 Agent Harness 构建（含可立即释放的停止任务修复）：
 
 ```powershell
-dist_share_latest\TCR_pMHC_Workbench\TCR_pMHC_Workbench.exe
+dist\TCR_pMHC_Workbench\TCR_pMHC_Workbench_fixed_stages.exe
 ```
 
-请先关闭旧的工作台进程，再从上面的入口启动。同一台电脑只允许一个工作台实例运行。
+请先关闭旧的工作台进程，再从上面的入口启动。旧进程不会加载新版本的三阶段论文抽取；同一台电脑只允许一个工作台实例运行。原 `TCR_pMHC_Workbench.exe` 保留不变。
 
 源码运行入口为 `desktop\tcr_pmhc_desktop.py`。本目录中的 `tcr_pmhc_app.py` 是历史 Streamlit 版本，保留用于兼容旧流程，不是当前 EXE 的启动入口。
 
@@ -22,7 +22,6 @@ gui\\
 
 - 全量记录以肽为主要观察对象，TCR、MHC/HLA、实验、结合、免疫原性和功能作为可选关联信息；
 - 数据浏览同时提供主 CSV、已导入待审核记录和已发布正式观察表；正式观察表可按来源类型、期刊和真实性证据标签查询；文献期刊优先从每行的 `journal`/`venue` 列识别，缺失时使用导入批次期刊；
-- 本地浏览的统一入口对候选观察、正式观察和两层合并的论文抽取观察，在 SQLite 中执行筛选、去重、分页与精确总数统计；候选与正式记录来源相同的组合视图只显示正式记录，深分页不设固定行数截断。
 - 检索 TCR CDR3、肽、MHC、记录 ID 和来源引用；
 - 浏览 369 个结果冲突候选组并保存回溯状态；
 - 浏览 23,362 个跨来源重叠组并保存处理状态；
@@ -30,7 +29,6 @@ gui\\
 - Agent 控制台：选择任务、Provider、模型、批次和候选/直接写入模式。
 - Agent 控制台支持自然语言检索、肽信息抽取、证据标签建议和普通问答；标签建议进入人工审核，不会自动发布。
 - Agent 请求等待通过非持久化心跳显示在对话和固定状态栏中；CodeBestie 长时间生成时不会因为本地等待计时自动中断，并发模型请求会在进程内排队，用户仍可用暂停/停止按钮主动中断。
-- 点击停止后界面显示“正在停止”，当前 Worker 保持占用状态，直到后台调用实际返回；迟到的模型结果会在候选持久化前丢弃，完成后才能启动同一页面的新任务。
 - Agent 任务队列：入队、执行、暂停、恢复和失败重试；队列实时保存当前阶段、已处理数、总数和最近心跳。程序异常退出后，重新打开任务队列会把超过 15 分钟没有心跳的任务安全标记为失败并保留中断原因，论文批处理可按每篇论文的已完成状态继续重试，不重复已完成项。
 - 导入与待确认页显示按状态、来源类型、期刊和证据标签统计；混合文件可按行映射来源数据库、来源类型和期刊，批次设置只作缺省值；导入页可直接载入现有主 CSV 作为待确认批次。工作台提供“打开待确认组”入口。
 - 大文件导入按 1,000 行提交；同一路径和 SHA-256 的 `running/failed` 批次会从已提交行号自动恢复，已完成批次不会重复导入。
@@ -64,16 +62,12 @@ $env:OPENAI_MODEL = "gpt-5-mini"
 $env:OPENAI_PROTOCOL = "auto"
 ```
 
-然后启动 `dist_share_latest\TCR_pMHC_Workbench\TCR_pMHC_Workbench.exe`。也可以直接在“Agent 控制台”输入 API Key 并点击“应用密钥”；Windows 版本会使用当前用户的 DPAPI 加密保存，重新启动软件后自动加载。密钥不会显示在输入框中，也不会写入数据库。然后选择 Provider、模型和 Base URL。
+然后启动 `dist\TCR_pMHC_Workbench\TCR_pMHC_Workbench.exe`。也可以直接在“Agent 控制台”输入 API Key 并点击“应用密钥”；Windows 版本会使用当前用户的 DPAPI 加密保存，重新启动软件后自动加载。密钥不会显示在输入框中，也不会写入数据库。然后选择 Provider、模型和 Base URL。
 
-“接口协议”支持自动、Responses API 和 Chat Completions API。自动模式先尝试 Responses，服务不支持时自动回退到 Chat Completions；只实现聊天接口的中转服务可直接选择 Chat Completions。配置区提供“稳定抽取”“兼容中转”“高质量分析”三个预设，应用后仍可手动调整。模型输入框支持手动填写模型 ID，点击“读取可用模型”会从服务端 `/models` 或 `/v1/models` 读取实际模型列表，避免把本软件预设模型误认为服务一定支持的模型。中转服务的 Base URL 以其文档为准；如果服务要求 `/v1`，请在地址中保留 `/v1`。
-
-论文 Agent 默认单次模型请求截止时间为 240 秒，单篇论文预算为 30 分钟；将 `TCR_PMHC_AGENT_REQUEST_TIMEOUT_SECONDS` 或 `TCR_PMHC_AGENT_MAX_DOCUMENT_SECONDS` 设置为 `0` 可显式关闭对应截止时间。请求追踪只保存请求 ID、协议、推理档、输入规模、尝试次数和状态，不保存完整密钥、提示词或论文证据正文。
+“接口协议”支持自动、Responses API 和 Chat Completions API。自动模式先尝试 Responses，服务不支持时自动回退到 Chat Completions；只实现聊天接口的中转服务可直接选择 Chat Completions。模型输入框支持手动填写模型 ID，点击“读取可用模型”会从服务端 `/models` 或 `/v1/models` 读取实际模型列表，避免把本软件预设模型误认为服务一定支持的模型。中转服务的 Base URL 以其文档为准；如果服务要求 `/v1`，请在地址中保留 `/v1`。
 
 不配置 API Key 时，数据浏览、冲突处理、跨来源重叠处理和本地文献证据保存仍可用；只有模型调用会被禁用。
 
 论文全文下载说明：检索结果会保留同一篇论文在多个来源的开放全文地址。下载时按 PMC XML、PMC PDF、Europe PMC、索引提供的 PDF/HTML 和出版社公开地址依次尝试；下载失败不会伪装成已下载，失败原因会保留在论文状态和批处理日志中。对只有 DOI/PMID 但没有 PMCID 的开放记录，默认使用 NCBI 公共标识转换服务补充查找 PMC 镜像。若网络环境不允许该补充查询，可设置 `TCR_PMHC_LOOKUP_PMC=0`。
-
-主论文远程读取使用流式下载，先检查 `Content-Length`，再按 `TCR_PMHC_DOCUMENT_MAX_BYTES` 默认 100 MiB 的累计字节上限读取；超限即停止读取。XML 正文和附件发现会拒绝 `DOCTYPE`/`ENTITY` 声明，避免处理带实体扩展的外部 XML。
 
 PMC XML 会保存章节、表格、图和补充材料的定位，审核时可在论文详情和证据条目中区分这些位置。该定位表示原文证据位置，不代表候选字段已经人工确认或已经发布到正式数据库。

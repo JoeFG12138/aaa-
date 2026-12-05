@@ -34,6 +34,24 @@ Operate the local tumor-peptide curation workbench through explicit tools and a 
 
 For new CSV, TSV, or XLSX data, use `preview_import` first, verify the field mapping and source metadata, then use `import_source` so raw rows and normalized values are stored in a versioned batch. Use `search_records` or `get_pair_group` for the curated, imported, and published observations, then resolve source files and references. Use PubMed/article tools for evidence. Generate field proposals and score proposals. Save candidates first. Publish only after the GUI approval state allows it.
 
+## Retrieval and deliverables
+
+`peptide_quick_search` is a fast substring lookup on the merged record view. When a term may live inside a payload note, an article title, an HLA allele or any other nested field, use `search_peptides_fulltext` instead. It searches a sidecar FTS5 index over every candidate-observation field plus study metadata, supports `phrase`/`any`/`all`/`prefix`, and falls back to substring matching for queries shorter than three characters. Its `snippet` and `evidence_ids` are candidates, not conclusions.
+
+User files dropped into the chat are copied into the workspace under `attachments/` and appear in `session_context.attachments`. Read them with `read_file`, `read_spreadsheet`, `read_docx` or `fetch_article_fulltext` before drawing conclusions; never treat the file name as evidence.
+
+Use `export_xlsx` for multi-sheet tabular results, `render_chart` for bar/line/pie/area charts, and `export_pdf` for a paginated text report. All three write inside the workspace and register an artifact for the right-hand file panel. They still require the normal L1 approval.
+
+## Cross-paper entity checks
+
+`search_records` returns loose observations; it does not answer "what do the papers say about this one peptide". Before writing any cross-paper statement, use `list_entity_observations` to enumerate every observation of one entity, and `diff_entity_across_studies` to compare its fields across papers.
+
+- Report `conflicting` values as they are; never pick one and silently drop the others.
+- `granularity_gap` (for example `MHC class I` vs `H2-Kb`, or `HLA-A2` vs `HLA-A*02:01`) is a difference in recording resolution, not a contradiction. Keep both and say which paper used which wording.
+- `varying` means free-text fields were worded differently; do not present it as a disagreement about the finding.
+- A field present in only one paper is `single_source`; it cannot support a claim that "multiple studies agree".
+
+
 Large imports are committed in chunks. If the same file path and SHA-256 has a `running` or `failed` batch, resume it from the last committed row; a completed batch must be treated as a duplicate.
 
 Queued Agent tasks are claimed before model or network work starts. If a process exits while a task is `running`, the GUI may recover it only after the task has been stale for at least 15 minutes. Recovery marks the task `failed`, preserves the interruption reason and audit context, and makes it eligible for an explicit retry; it must not start a second worker while the original claim is still fresh.

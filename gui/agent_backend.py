@@ -10,13 +10,11 @@ import csv
 import difflib
 import hashlib
 import html
-from html.parser import HTMLParser
 from collections import defaultdict
 from io import BytesIO
 import json
 import os
 import queue
-import random
 import re
 import shutil
 import sqlite3
@@ -27,7 +25,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 import xml.etree.ElementTree as ET
 
 import requests
@@ -44,7 +42,11 @@ elif getattr(sys, "frozen", False):
     ROOT = Path(sys.executable).resolve().parent
 else:
     ROOT = Path(__file__).resolve().parents[1]
-INV = ROOT / "data" / "inventory"
+# Code (ROOT/gui) and data (DATA_ROOT/data) can live in different folders.
+# This lets a share build keep its patched source while reading the user's
+# full local database from another checkout.
+DATA_ROOT = Path(os.getenv("TCR_PMHC_DATA_ROOT", str(ROOT))).resolve()
+INV = DATA_ROOT / "data" / "inventory"
 DATA = INV / "tcr_pmhc_all_records_v1_labeled_candidates.csv"
 if not DATA.exists():
     DATA = INV / "tcr_pmhc_all_records_v1_scored.csv"
@@ -179,22 +181,8 @@ REASONING_EFFORTS = ("auto", "none", "minimal", "low", "medium", "high", "xhigh"
 MODEL_PRESETS = (
     "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6",
     "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5-mini",
-    "gpt-4.1-mini", "gpt-4o-mini",
+    "gpt-4.1-mini", "gpt-4o-mini", "deepseek-chat", "deepseek-reasoner",
 )
-
-PROVIDER_CONFIGURATION_PRESETS = {
-    "stable_extraction": {"protocol": "chat_completions", "reasoning_effort": "high"},
-    "compatible_relay": {"protocol": "chat_completions", "reasoning_effort": "none"},
-    "high_quality": {"protocol": "responses", "reasoning_effort": "high"},
-}
-
-
-def provider_configuration_preset(name: str) -> dict[str, str]:
-    """Return a copy of a validated protocol/reasoning configuration preset."""
-    key = str(name or "").strip().lower()
-    if key not in PROVIDER_CONFIGURATION_PRESETS:
-        raise KeyError(f"未知服务配置预设：{name}")
-    return dict(PROVIDER_CONFIGURATION_PRESETS[key])
 
 
 def default_model_for_provider(provider: str | None = None) -> str:
@@ -207,6 +195,8 @@ def default_model_for_provider(provider: str | None = None) -> str:
     # gateway may expose additional models depending on the selected key.
     if provider_id in {"codebestie", "code bestie"}:
         return "gpt-5.6-sol"
+    if provider_id in {"deepseek", "deepseek official", "deepseek官方"}:
+        return "deepseek-chat"
     return "gpt-5-mini"
 
 
@@ -225,6 +215,8 @@ def default_base_url_for_provider(provider: str | None = None) -> str:
     provider_id = str(provider or os.getenv("OPENAI_PROVIDER", "")).strip().lower()
     if provider_id in {"codebestie", "code bestie"}:
         return "https://codebestie.org"
+    if provider_id in {"deepseek", "deepseek official", "deepseek官方"}:
+        return "https://api.deepseek.com"
     return ""
 
 
@@ -891,7 +883,12 @@ def _migrate_legacy_label_assignments(conn: sqlite3.Connection) -> None:
 
 
 def simplify_literature_query(topic: str) -> str:
-    """Turn a beginner-friendly topic into a broad, reproducible literature query."""
+    """Expand a topic into a reproducible query while preserving its intent.
+
+    Earlier versions unconditionally prepended a TCR clause, so "肿瘤抗原肽"
+    became a TCR-plus-cancer query and dropped the peptide constraint.  Only
+    add a clause when the user actually named that concept.
+    """
     value = str(topic or "").strip()
     if not value:
         return LITERATURE_TOPIC_PRESETS["peptide_tumor"]
@@ -906,6 +903,10 @@ def simplify_literature_query(topic: str) -> str:
     if value in LITERATURE_TOPIC_PRESETS:
         return LITERATURE_TOPIC_PRESETS[value]
     groups = []
+    if any(token in lowered for token in (
+        "肽", "peptide", "表位", "epitope", "抗原肽", "antigen peptide",
+    )):
+        groups.append('(peptide OR "antigen peptide" OR epitope)')
     if any(token in lowered for token in ("tcr", "t-cell receptor", "t cell receptor", "受体", "cdr3", "克隆型")):
         groups.append('(TCR OR "T-cell receptor" OR CDR3 OR clonotype)')
     if any(token in lowered for token in ("pmhc", "p-mhc", "peptide-mhc", "肽-mhc", "hla", "mhc", "四聚体", "tetramer", "multimer")):
@@ -926,8 +927,6 @@ def simplify_literature_query(topic: str) -> str:
             groups.append(f'"{english}"')
             break
     if groups:
-        if not any(group.startswith("(TCR") for group in groups):
-            groups.insert(0, '(TCR OR "T-cell receptor" OR CDR3)')
         return " AND ".join(dict.fromkeys(groups))
     return value
 
@@ -936,8 +935,79 @@ def is_literature_search_request(text: str) -> bool:
     """Recognize broad external-literature requests before model routing."""
     value = re.sub(r"\s+", "", str(text or "").lower())
     search_markers = ("检索", "搜索", "查找", "查文献", "查论文", "网上检索", "在线检索", "找", "找文献", "找论文", "收集", "发现", "挖掘", "search", "find", "discover", "literature")
-    topic_markers = ("tcr", "t-cell", "pmhc", "p-mhc", "mhc", "hla", "肿瘤", "新抗原", "抗原", "文献", "论文", "literature", "paper", "publication", "article")
-    return any(marker in value for marker in search_markers) and (any(marker in value for marker in topic_markers) or value in {"网上检索", "在线检索", "检索", "online search", "onlinesearch"})
+    topic_markers = ("tcr", "t-cell", "pmhc", "p-mhc", "mhc", "hla", "肿瘤", "新抗原", "抗原", "文献", "论文", "文章", "literature", "paper", "publication", "article")
+    generic = any(marker in value for marker in search_markers) and (
+        any(marker in value for marker in topic_markers)
+        or value in {"网上检索", "在线检索", "检索", "online search", "onlinesearch"}
+    )
+    if generic:
+        return True
+    # A hard count plus an explicit literature noun is an unambiguous request
+    # even without a search verb, e.g. "给我十二篇相关的文章" / "20 papers".
+    literature_nouns = ("文献", "论文", "文章", "paper", "article", "publication", "study")
+    if extract_requested_paper_count(text) > 0 and any(noun in value for noun in literature_nouns):
+        return True
+    return False
+
+
+def extract_requested_paper_count(text: str) -> int:
+    """Extract an explicit number of papers from a user request.
+
+    Returns 0 when the request carries no count, so callers can keep their
+    existing broad default instead of silently turning "找文献" into "一篇".
+    Covers Chinese numerals (including compound forms like 十二/二十/一百二十),
+    Arabic digits, and English forms (2 papers, one article, a single study).
+    """
+    value = str(text or "").strip()
+    if not value:
+        return 0
+
+    def _cn_number(token: str) -> int:
+        if token == "单":
+            return 1
+        digits = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                  "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+        total = 0
+        section = 0
+        current = 0
+        for char in token:
+            if char in digits:
+                current = digits[char]
+            elif char == "十":
+                section += (current or 1) * 10
+                current = 0
+            elif char == "百":
+                section += (current or 1) * 100
+                current = 0
+            else:
+                return 0
+        return total + section + current
+
+    chinese = re.search(r"([零一二两三四五六七八九十百]+|单)\s*(?:篇|份|个|条|项)(?:文献|论文|文章)?", value)
+    if chinese:
+        number = _cn_number(chinese.group(1))
+        if 1 <= number <= 1000:
+            return number
+        return 0
+    digit = re.search(r"(\d{1,4})\s*(?:篇|份|个|条|项)(?:文献|论文|文章)?", value)
+    if digit:
+        number = int(digit.group(1))
+        return number if 1 <= number <= 1000 else 0
+    noun = r"(?:papers?|articles?|stud(?:y|ies))"
+    english_digit = re.search(rf"\b(\d{{1,4}})\s+{noun}\b", value, re.IGNORECASE)
+    if english_digit:
+        number = int(english_digit.group(1))
+        return number if 1 <= number <= 1000 else 0
+    en_words = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12, "twenty": 20, "thirty": 30,
+        "a": 1, "an": 1, "single": 1,
+    }
+    english_word = re.search(rf"\b({ '|'.join(en_words) })\s+{noun}\b", value, re.IGNORECASE)
+    if english_word:
+        return en_words[english_word.group(1).lower()]
+    return 0
 
 
 def _review_status_from_text(value: str, default: str = "approved") -> str:
@@ -1334,8 +1404,19 @@ def infer_local_route(instruction: str, session_context: dict[str, Any] | None =
             }
 
     # Questions about a workflow are answers, not an instruction to run it.
-    explanation_markers = ("如何", "怎么", "为什么", "是什么", "what", "how", "why")
-    permission_markers = ("能否", "可以吗", "是否", "can")
+    # Chinese markers are matched as substrings; English markers must be whole
+    # words on the ORIGINAL text (value removes all spaces), otherwise "can"
+    # in "cancer"/"candidate" or "how" in "show" would be misread as a
+    # question and route a concrete request to general_question.
+    zh_explanation_markers = ("如何", "怎么", "为什么", "是什么", "什么是", "何谓")
+    zh_permission_markers = ("能否", "可以吗", "是否")
+    raw_lower = raw.lower()
+    asks_explanation = any(marker in value for marker in zh_explanation_markers) or bool(
+        re.search(r"\b(?:what|how|why)\b", raw_lower, re.IGNORECASE)
+    )
+    asks_permission = any(marker in value for marker in zh_permission_markers) or bool(
+        re.search(r"\bcan\b", raw_lower, re.IGNORECASE)
+    )
     action_intent_markers = (
         "帮我", "请帮", "检索", "搜索", "查找", "查询", "找文献", "找论文", "执行", "开始",
         "extract", "search", "find", "run",
@@ -1344,8 +1425,7 @@ def infer_local_route(instruction: str, session_context: dict[str, Any] | None =
         "立即执行", "开始执行", "执行任务", "开始检索", "开始搜索", "直接检索",
         "run now", "search now", "execute",
     )
-    asks_explanation = any(marker in value for marker in explanation_markers)
-    if any(marker in value for marker in permission_markers):
+    if asks_permission:
         # "能否帮我检索" is an actionable request; a bare "能否回答" is
         # an ordinary question and should be answered by the model.
         asks_explanation = not any(marker in value for marker in action_intent_markers)
@@ -1366,11 +1446,23 @@ def infer_local_route(instruction: str, session_context: dict[str, Any] | None =
     if is_literature_search_request(raw):
         compact = re.sub(r"\s+", "", value)
         search_only = any(marker in compact for marker in ("只检索", "仅检索", "只搜索", "只找论文", "只找文献", "仅查论文", "仅查文献", "searchonly"))
-        return {
+        route = {
             **base,
             "task_type": "search_all" if search_only else "literature_pipeline",
             "rationale": "识别为仅检索请求" if search_only else "识别为论文检索、下载、标签和抽取任务准备请求",
         }
+        # An explicit count is a hard constraint, not decoration.  Carry it
+        # forward as a slot so downstream code cannot replace it with the
+        # pipeline's broad 1000-record default.
+        requested_count = extract_requested_paper_count(raw)
+        if requested_count:
+            route["max_records"] = requested_count
+            # An explicit count means the user wants to inspect that small
+            # set first.  Show the papers instead of silently running model
+            # extraction over them; "抽取这些" continues the same search.
+            route["create_extraction_task"] = False
+            route["rationale"] += f"；用户限定 {requested_count} 篇，先展示结果，抽取需另行确认"
+        return route
 
     pmid_match = re.search(r"(?:pmid\s*[:：]?\s*|pubmed\s+)(\d{5,})", raw, re.IGNORECASE)
     doi_match = re.search(r"10\.\d{4,9}/\S+", raw, re.IGNORECASE)
@@ -1511,27 +1603,6 @@ def _initialize_database_connection() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_literature_download_attempts_candidate
             ON literature_download_attempts(candidate_id, started_at);
-        CREATE TABLE IF NOT EXISTS literature_attachments (
-            attachment_id TEXT PRIMARY KEY,
-            candidate_id TEXT NOT NULL,
-            attachment_url TEXT NOT NULL,
-            filename TEXT NOT NULL DEFAULT '',
-            content_type TEXT NOT NULL DEFAULT '',
-            declared_bytes INTEGER,
-            downloaded_bytes INTEGER,
-            downloaded_sha256 TEXT NOT NULL DEFAULT '',
-            local_path TEXT NOT NULL DEFAULT '',
-            discovered_from TEXT NOT NULL DEFAULT '',
-            download_status TEXT NOT NULL DEFAULT 'pending',
-            parse_status TEXT NOT NULL DEFAULT 'pending',
-            error TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(candidate_id, attachment_url),
-            FOREIGN KEY(candidate_id) REFERENCES literature_candidates(candidate_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_literature_attachments_candidate
-            ON literature_attachments(candidate_id, download_status, parse_status);
         CREATE TABLE IF NOT EXISTS literature_processing_state (
             processing_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL,
             data_profile TEXT NOT NULL, search_id TEXT, status TEXT NOT NULL DEFAULT 'pending',
@@ -1676,6 +1747,18 @@ def _initialize_database_connection() -> sqlite3.Connection:
             input_scope TEXT, status TEXT NOT NULL, output_json TEXT,
             error TEXT, started_at TEXT NOT NULL, finished_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS model_usage (
+            usage_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT 'manual',
+            input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+            estimated_cost REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'CNY',
+            tokens_estimated INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_usage_run ON model_usage(run_id, created_at);
         CREATE TABLE IF NOT EXISTS agent_runtime_events (
             event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
             sequence_no INTEGER NOT NULL, event_type TEXT NOT NULL,
@@ -1824,7 +1907,6 @@ def _initialize_database_connection() -> sqlite3.Connection:
     _ensure_column(conn, "imported_records", "evidence_tags", "TEXT NOT NULL DEFAULT '[]'")
     _ensure_column(conn, "imported_records", "validation_flags", "TEXT NOT NULL DEFAULT '[]'")
     _ensure_column(conn, "evidence_items", "evidence_tags", "TEXT NOT NULL DEFAULT '[]'")
-    _ensure_column(conn, "evidence_items", "locator_status", "TEXT NOT NULL DEFAULT 'fulltext'")
     _ensure_column(conn, "field_proposals", "locator", "TEXT")
     _ensure_column(conn, "observations", "source_file_id", "TEXT")
     _ensure_column(conn, "observations", "source_sha256", "TEXT")
@@ -2185,11 +2267,11 @@ def sync_source_inventory(conn: sqlite3.Connection) -> None:
                 lowered = [part.lower() for part in parts]
                 if "data" in lowered:
                     data_index = lowered.index("data")
-                    rebased = ROOT / Path(*parts[data_index:])
+                    rebased = DATA_ROOT / Path(*parts[data_index:])
                     if rebased.exists():
                         path = rebased
                 if not path.exists():
-                    fallback = ROOT / "data" / "raw" / path.name
+                    fallback = DATA_ROOT / "data" / "raw" / path.name
                     if fallback.exists():
                         path = fallback
             resolved_path = str(path)
@@ -3326,8 +3408,15 @@ def load_agent_session_checkpoint(run_id: str) -> dict[str, Any]:
 
 
 def save_agent_session_checkpoint(run_id: str, messages: list[dict[str, Any]],
-                                  next_tool_round: int, session_context: dict[str, Any] | None = None) -> None:
-    """Persist a bounded Agent transcript without storing hidden reasoning."""
+                                  next_tool_round: int, session_context: dict[str, Any] | None = None,
+                                  pending_turn: dict[str, Any] | None = None) -> None:
+    """Persist a bounded Agent transcript without storing hidden reasoning.
+
+    ``pending_turn`` keeps the exact tool call that is waiting for human
+    approval. Resuming replays that call instead of asking the model again,
+    so an approval can never be silently invalidated by re-generated
+    arguments.
+    """
     key = str(run_id or "").strip()
     if not key or not isinstance(messages, list):
         return
@@ -3347,6 +3436,7 @@ def save_agent_session_checkpoint(run_id: str, messages: list[dict[str, Any]],
         "messages": safe_messages,
         "next_tool_round": max(0, int(next_tool_round or 0)),
         "session_context": dict(session_context or {}),
+        "pending_turn": pending_turn if isinstance(pending_turn, dict) else {},
         "updated_at": utc_now(),
     }
     conn = connect()
@@ -4002,7 +4092,7 @@ def save_label_definition(label_key: str, label_name: str, group_key: str,
             "INSERT INTO audit_log VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (stable_id("audit", f"label_definition|{resolved_id}|{time.time_ns()}"), "label_definition", resolved_id,
              "definition", "", json.dumps({"name": name, "group": group, "version": next_version}, ensure_ascii=False),
-             "修改肿瘤肽标签定义", "[]", "", actor or "gui_user", now),
+             "修改肿瘤抗原肽标签定义", "[]", "", actor or "gui_user", now),
         )
     else:
         resolved_id = stable_id("label", key)
@@ -4014,7 +4104,7 @@ def save_label_definition(label_key: str, label_name: str, group_key: str,
         conn.execute(
             "INSERT INTO audit_log VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (stable_id("audit", f"label_definition_create|{resolved_id}|{time.time_ns()}"), "label_definition", resolved_id,
-             "definition", "", name, "新增肿瘤肽标签", "[]", "", actor or "gui_user", now),
+             "definition", "", name, "新增肿瘤抗原肽标签", "[]", "", actor or "gui_user", now),
         )
     conn.commit()
     row = conn.execute("SELECT * FROM label_definitions WHERE label_id=?", (resolved_id,)).fetchone()
@@ -4182,42 +4272,6 @@ def _label_assignment_index(include_suggested: bool = True) -> dict[tuple[str, s
     return index
 
 
-def _label_assignments_for_subjects(
-    subjects: list[tuple[str, str]], *, include_suggested: bool = True,
-) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """Load current label details only for the subjects on the visible page."""
-    unique_subjects = list(dict.fromkeys(
-        (str(subject_type), str(subject_id))
-        for subject_type, subject_id in subjects
-        if str(subject_type).strip() and str(subject_id).strip()
-    ))
-    if not unique_subjects:
-        return {}
-    clauses = ["(" + " AND ".join(("a.subject_type=?", "a.subject_id=?")) + ")" for _ in unique_subjects]
-    params: list[Any] = [value for pair in unique_subjects for value in pair]
-    where = " OR ".join(clauses)
-    status_filter = "a.review_status IN ('suggested','confirmed','confirmed_metadata')"
-    if not include_suggested:
-        status_filter = "a.review_status IN ('confirmed','confirmed_metadata')"
-    conn = connect()
-    rows = conn.execute(
-        "SELECT a.*,d.label_key,d.label_name,d.group_key,d.description,d.scope,d.active,d.version AS definition_version "
-        "FROM label_assignments a JOIN label_definitions d ON d.label_id=a.label_id "
-        f"WHERE ({where}) AND {status_filter} ORDER BY a.updated_at DESC",
-        tuple(params),
-    ).fetchall()
-    conn.close()
-    index: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for raw in rows:
-        item = dict(raw)
-        try:
-            item["evidence_ids"] = json.loads(item.pop("evidence_ids_json") or "[]")
-        except (TypeError, ValueError, json.JSONDecodeError):
-            item["evidence_ids"] = []
-        index.setdefault((str(item.get("subject_type") or ""), str(item.get("subject_id") or "")), []).append(item)
-    return index
-
-
 def _label_filter_matches(index: dict[tuple[str, str], list[dict[str, Any]]],
                           subject_keys: list[tuple[str, str]], label_keys: list[str] | None,
                           match_mode: str = "all", ai_confidence_min: str = "",
@@ -4289,7 +4343,7 @@ def review_label_assignment(assignment_id: str, status: str, actor: str = "gui_u
     conn.execute(
         "INSERT INTO audit_log VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (stable_id("audit", f"label_assignment|{assignment_id}|{time.time_ns()}"), "label_assignment", str(assignment_id),
-         "review_status", previous, status, note or "人工审核肿瘤肽标签", row["evidence_ids_json"] or "[]", row["run_id"] or "", actor or "gui_user", utc_now()),
+         "review_status", previous, status, note or "人工审核肿瘤抗原肽标签", row["evidence_ids_json"] or "[]", row["run_id"] or "", actor or "gui_user", utc_now()),
     )
     conn.commit()
     conn.close()
@@ -4576,8 +4630,7 @@ def review_new_label_proposal(proposal_id: str, action: str, actor: str = "gui_u
 def save_evidence(study_id: str | None, evidence_type: str, source_path: str = "",
                   source_url: str = "", locator: str = "", quote: str = "",
                   agent_run_id: str | None = None,
-                  evidence_tags: list[str] | None = None,
-                  locator_status: str = "fulltext") -> str:
+                  evidence_tags: list[str] | None = None) -> str:
     evidence_id = stable_id("ev", "|".join((study_id or "", evidence_type, source_path, source_url, locator, quote)))
     conn = connect()
     dynamic_tags = {
@@ -4588,10 +4641,10 @@ def save_evidence(study_id: str | None, evidence_type: str, source_path: str = "
     allowed_keys = set(EVIDENCE_TAGS) | dynamic_tags
     allowed_tags = [tag for tag in (evidence_tags or []) if tag in allowed_keys]
     conn.execute(
-        "INSERT OR IGNORE INTO evidence_items(evidence_id,study_id,evidence_type,source_path,source_url,locator,quote,content_hash,retrieved_at,agent_run_id,evidence_tags,locator_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO evidence_items(evidence_id,study_id,evidence_type,source_path,source_url,locator,quote,content_hash,retrieved_at,agent_run_id,evidence_tags) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (evidence_id, study_id, evidence_type, source_path, source_url, locator, quote,
          hashlib.sha256(quote.encode("utf-8")).hexdigest(), utc_now(), agent_run_id,
-         json.dumps(allowed_tags, ensure_ascii=False), str(locator_status or "fulltext")),
+         json.dumps(allowed_tags, ensure_ascii=False)),
     )
     conn.commit()
     conn.close()
@@ -6261,80 +6314,6 @@ def _candidate_observation_local_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _candidate_observation_sql_filter(query: str = "", source: str = "", source_type: str = "",
-                                      journal: str = "", evidence_tags: list[str] | None = None,
-                                      review_status: str = "", antigen_class: str = "",
-                                      antigen_evidence_tags: list[str] | None = None,
-                                      tag_match_mode: str = "all", label_keys: list[str] | None = None,
-                                      label_match_mode: str = "all", label_ai_confidence_min: str = "",
-                                      label_evidence_strength_min: str = "",
-                                      label_locator_statuses: list[str] | None = None,
-                                      include_metadata_labels: bool = True) -> tuple[str, list[Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if review_status:
-        clauses.append("c.review_status=?")
-        params.append(review_status)
-    if source_type:
-        clauses.append("c.source_type=?")
-        params.append(source_type)
-    if source:
-        clauses.append("c.source_database=?")
-        params.append(source)
-    if journal:
-        clauses.append("lower(COALESCE(NULLIF(c.journal,''),json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json ELSE '{}' END,'$.journal'),'')) LIKE ?")
-        params.append(f"%{journal.lower()}%")
-    if query.strip():
-        token = f"%{query.strip().lower()}%"
-        clauses.append("(lower(c.candidate_id) LIKE ? OR lower(c.study_id) LIKE ? OR lower(c.source_database) LIKE ? OR lower(c.source_type) LIKE ? OR lower(c.journal) LIKE ? OR lower(c.source_reference) LIKE ? OR lower(c.pair_key) LIKE ? OR lower(c.provisional_class) LIKE ? OR lower(c.confirmed_class) LIKE ? OR lower(c.payload_json) LIKE ?)")
-        params.extend([token] * 10)
-    if antigen_class:
-        safe_payload = "CASE WHEN json_valid(c.payload_json) THEN c.payload_json ELSE '{}' END"
-        clauses.append(f"(c.provisional_class=? OR c.confirmed_class=? OR json_extract({safe_payload},'$.antigen_class')=? OR json_extract({safe_payload},'$.provisional_class')=? OR json_extract({safe_payload},'$.confirmed_class')=?)")
-        params.extend([antigen_class] * 5)
-    for field, selected_values in (("evidence_tags", evidence_tags), ("antigen_evidence_tags", antigen_evidence_tags)):
-        values = [str(value).strip().lower() for value in (selected_values or []) if str(value).strip()]
-        if not values:
-            continue
-        safe_payload = "CASE WHEN json_valid(c.payload_json) THEN c.payload_json ELSE '{}' END"
-        array_expr = f"CASE WHEN json_type({safe_payload},'$.{field}') IS NOT NULL THEN json_extract({safe_payload},'$.{field}') ELSE '[]' END"
-        tests = [f"EXISTS (SELECT 1 FROM json_each({array_expr}) tag WHERE lower(CAST(tag.value AS TEXT))=?)" for _ in values]
-        clauses.append("(" + (" OR " if str(tag_match_mode or "all").lower() == "any" else " AND ").join(tests) + ")")
-        params.extend(values)
-    requested_labels = [str(value).strip() for value in (label_keys or []) if str(value).strip()]
-    if requested_labels:
-        locators = {str(value).strip() for value in (label_locator_statuses or []) if str(value).strip()}
-        exclude_pending = "exclude_pending" in locators
-        locators.discard("exclude_pending")
-        rank = {"weak": 1, "medium": 2, "strong": 3}
-        ai_min = rank.get(str(label_ai_confidence_min or "").lower(), 0)
-        evidence_min = rank.get(str(label_evidence_strength_min or "").lower(), 0)
-        predicates = []
-        safe_payload = "CASE WHEN json_valid(c.payload_json) THEN c.payload_json ELSE '{}' END"
-        for label_key in requested_labels:
-            filters = [
-                "ld.label_key=?", "la.review_status IN ('suggested','confirmed','confirmed_metadata')",
-                f"((la.subject_type='peptide_observation' AND la.subject_id=json_extract({safe_payload},'$.entity_id')) OR (la.subject_type='literature_candidate' AND la.subject_id=c.candidate_id))",
-            ]
-            params.append(label_key)
-            if not include_metadata_labels:
-                filters.append("la.locator_status<>'metadata'")
-            if exclude_pending:
-                filters.append("ld.label_key<>'evidence_pending'")
-            if locators:
-                filters.append("la.locator_status IN (" + ",".join("?" for _ in locators) + ")")
-                params.extend(sorted(locators))
-            if ai_min:
-                filters.append("CASE la.ai_confidence WHEN 'weak' THEN 1 WHEN 'medium' THEN 2 WHEN 'strong' THEN 3 ELSE 0 END>=?")
-                params.append(ai_min)
-            if evidence_min:
-                filters.append("CASE la.evidence_strength WHEN 'weak' THEN 1 WHEN 'medium' THEN 2 WHEN 'strong' THEN 3 ELSE 0 END>=?")
-                params.append(evidence_min)
-            predicates.append("EXISTS (SELECT 1 FROM label_assignments la JOIN label_definitions ld ON ld.label_id=la.label_id WHERE " + " AND ".join(filters) + ")")
-        clauses.append("(" + (" OR " if str(label_match_mode or "all").lower() == "any" else " AND ").join(predicates) + ")")
-    return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
-
-
 def search_candidate_observations_page(query: str = "", source: str = "",
                                        limit: int = 100, offset: int = 0,
                                        source_type: str = "literature", journal: str = "",
@@ -6349,47 +6328,61 @@ def search_candidate_observations_page(query: str = "", source: str = "",
                                        label_locator_statuses: list[str] | None = None,
                                        include_metadata_labels: bool = True) -> dict[str, Any]:
     """Browse un-published paper observations without exposing them as formal data."""
-    requested_labels = [str(value).strip() for value in (label_keys or []) if str(value).strip()]
-    where, params = _candidate_observation_sql_filter(
-        query, source, source_type, journal, evidence_tags, review_status,
-        antigen_class, antigen_evidence_tags, tag_match_mode, label_keys,
-        label_match_mode, label_ai_confidence_min, label_evidence_strength_min,
-        label_locator_statuses, include_metadata_labels,
-    )
     conn = connect()
-    total = int(conn.execute(
-        f"SELECT COUNT(*) FROM candidate_observations c {where}", tuple(params),
-    ).fetchone()[0])
-    page_params = [*params, max(1, int(limit)), max(0, int(offset))]
+    clauses: list[str] = []
+    params: list[Any] = []
+    if review_status:
+        clauses.append("review_status=?")
+        params.append(review_status)
+    if source_type:
+        clauses.append("source_type=?")
+        params.append(source_type)
+    if source:
+        clauses.append("source_database=?")
+        params.append(source)
+    if journal:
+        clauses.append("lower(journal) LIKE ?")
+        params.append(f"%{journal.lower()}%")
     rows = conn.execute(
-        f"SELECT c.* FROM candidate_observations c {where} "
-        "ORDER BY c.created_at DESC, c.candidate_id DESC LIMIT ? OFFSET ?",
-        tuple(page_params),
+        "SELECT * FROM candidate_observations "
+        + (f"WHERE {' AND '.join(clauses)} " if clauses else "")
+        + "ORDER BY created_at DESC",
+        tuple(params),
     ).fetchall()
-    label_ids = [str(row["candidate_id"]) for row in rows] if requested_labels else []
-    entity_ids = []
-    if label_ids:
-        for row in rows:
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = {}
-            entity_ids.append(str(payload.get("entity_id") or ""))
     conn.close()
-
-    output = [_candidate_observation_local_row(row) for row in rows]
-    if requested_labels:
-        assignments = _label_assignments_for_subjects(
-            [("peptide_observation", value) for value in entity_ids]
-            + [("literature_candidate", value) for value in label_ids],
-            include_suggested=True,
-        )
-        for item in output:
+    label_index = _label_assignment_index() if label_keys else {}
+    query_value = str(query or "").strip().lower()
+    output: list[dict[str, Any]] = []
+    for raw_row in rows:
+        item = _candidate_observation_local_row(raw_row)
+        if query_value:
+            searchable = json.dumps(item, ensure_ascii=False).lower()
+            if query_value not in searchable:
+                continue
+        if journal and journal.lower() not in str(item.get("journal") or "").lower():
+            continue
+        if antigen_class and antigen_class not in {
+            str(item.get("antigen_class") or ""), str(item.get("provisional_class") or ""),
+            str(item.get("confirmed_class") or ""),
+        }:
+            continue
+        if not _tags_match(evidence_tags, item.get("evidence_tags"), tag_match_mode):
+            continue
+        if not _tags_match(antigen_evidence_tags, item.get("antigen_evidence_tags"), tag_match_mode):
+            continue
+        subject_keys = [("peptide_observation", str(item.get("entity_id") or "")), ("literature_candidate", str(item.get("candidate_id") or ""))]
+        if not _label_filter_matches(label_index, subject_keys, label_keys, label_match_mode, label_ai_confidence_min, label_evidence_strength_min, label_locator_statuses, include_metadata_labels):
+            continue
+        if label_keys:
             item["label_assignments"] = [
-                *assignments.get(("peptide_observation", str(item.get("entity_id") or "")), []),
-                *assignments.get(("literature_candidate", str(item.get("candidate_id") or "")), []),
+                *label_index.get(subject_keys[0], []),
+                *label_index.get(subject_keys[1], []),
             ]
-    return {"rows": output, "total_count": total}
+        output.append(item)
+    total = len(output)
+    start = max(0, int(offset))
+    end = start + max(1, int(limit))
+    return {"rows": output[start:end], "total_count": total}
 
 
 def search_literature_candidates_page(query: str = "", source: str = "",
@@ -7627,53 +7620,6 @@ def _ensure_master_record_index() -> sqlite3.Connection | None:
         return None
 
 
-def _master_index_filter(index_conn: sqlite3.Connection, query: str = "", source: str = "",
-                         source_type: str = "", journal: str = "", antigen_class: str = "",
-                         evidence_tags: list[str] | None = None,
-                         antigen_evidence_tags: list[str] | None = None,
-                         tag_match_mode: str = "all") -> tuple[list[str], list[Any]]:
-    """Build the shared master-record WHERE used by pages and counts."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if source:
-        clauses.append("source_database=?")
-        params.append(source)
-    if source_type:
-        clauses.append("source_type=?")
-        params.append(source_type)
-    if journal:
-        clauses.append("lower(journal) LIKE ?")
-        params.append(f"%{journal.lower()}%")
-    if antigen_class:
-        clauses.append("antigen_class=?")
-        params.append(antigen_class)
-    for field, requested in (("evidence_tags", evidence_tags), ("antigen_evidence_tags", antigen_evidence_tags)):
-        requested_values = [str(tag).lower() for tag in (requested or []) if str(tag).strip()]
-        if requested_values:
-            tag_clauses = [
-                "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({0}) THEN {0} ELSE '[]' END) AS tag WHERE lower(CAST(tag.value AS TEXT)) = ?)".format(field)
-                for _ in requested_values
-            ]
-            joiner = " OR " if str(tag_match_mode or "all").lower() == "any" else " AND "
-            clauses.append("(" + joiner.join(tag_clauses) + ")")
-            params.extend(requested_values)
-    if query:
-        usecols = list(MASTER_INDEX_COLUMNS)
-        fts_terms = [term for term in re.findall(r"[\w]+", query.strip().lower(), flags=re.UNICODE) if term.strip()]
-        fts_exists = index_conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='master_records_fts'"
-        ).fetchone()
-        if fts_terms and fts_exists:
-            match_text = " AND ".join('"' + term.replace('"', '""') + '"*' for term in fts_terms)
-            clauses.append("row_id IN (SELECT row_id FROM master_records_fts WHERE master_records_fts MATCH ?)")
-            params.append(match_text)
-        else:
-            token = f"%{query.strip().lower()}%"
-            clauses.append("(" + " OR ".join(f"lower({field}) LIKE ?" for field in usecols) + ")")
-            params.extend([token] * len(usecols))
-    return clauses, params
-
-
 def search_records(query: str, source: str = "", limit: int = 100, offset: int = 0,
                    antigen_class: str = "",
                    antigen_evidence_tags: list[str] | None = None,
@@ -7686,12 +7632,38 @@ def search_records(query: str, source: str = "", limit: int = 100, offset: int =
     index_conn = _ensure_master_record_index()
     usecols = list(MASTER_INDEX_COLUMNS)
     if index_conn is not None:
-        # Build one exact filter for both rows and counts. In particular,
-        # tag predicates must run before LIMIT/OFFSET.
-        clauses, params = _master_index_filter(
-            index_conn, query, source, source_type, journal, antigen_class,
-            evidence_tags, antigen_evidence_tags, tag_match_mode,
-        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source:
+            clauses.append("source_database=?")
+            params.append(source)
+        if source_type:
+            clauses.append("source_type=?")
+            params.append(source_type)
+        if journal:
+            clauses.append("lower(journal) LIKE ?")
+            params.append(f"%{journal.lower()}%")
+        if antigen_class:
+            clauses.append("antigen_class=?")
+            params.append(antigen_class)
+        for field, requested in (("evidence_tags", evidence_tags), ("antigen_evidence_tags", antigen_evidence_tags)):
+            requested_values = [str(tag).lower() for tag in (requested or []) if str(tag).strip()]
+            if requested_values:
+                tag_clauses = [f"lower({field}) LIKE ?" for _ in requested_values]
+                joiner = " OR " if str(tag_match_mode or "all").lower() == "any" else " AND "
+                clauses.append("(" + joiner.join(tag_clauses) + ")")
+                params.extend(f"%{tag}%" for tag in requested_values)
+        if query:
+            # Substring matching must agree with count_local_records (which
+            # uses ``query in field``). FTS5 prefix matching only finds tokens
+            # that START with the term, so peptide/CDR3 fragments such as
+            # "ILGFVFTL" or "IVGGNEQ" returned no rows even though hundreds of
+            # matching records exist -> the page looked empty while the count
+            # showed thousands. Use LIKE over the indexed columns so the row
+            # query and the total count apply the identical filter.
+            token = f"%{query}%"
+            clauses.append("(" + " OR ".join(f"lower({field}) LIKE ?" for field in usecols) + ")")
+            params.extend([token] * len(usecols))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([max(1, int(limit)), max(0, int(offset))])
         rows = index_conn.execute(
@@ -7832,179 +7804,7 @@ def search_imported_records(query: str, source: str = "", limit: int = 100, offs
     return output
 
 
-def _observation_sql_filter(query: str = "", source: str = "", source_type: str = "",
-                            journal: str = "", evidence_tags: list[str] | None = None,
-                            antigen_class: str = "", antigen_evidence_tags: list[str] | None = None,
-                            tag_match_mode: str = "all", label_keys: list[str] | None = None,
-                            label_match_mode: str = "all", label_ai_confidence_min: str = "",
-                            label_evidence_strength_min: str = "",
-                            label_locator_statuses: list[str] | None = None,
-                            include_metadata_labels: bool = True) -> tuple[str, list[Any]]:
-    """Build the formal-observation filter shared by page and count queries."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    safe_payload = "CASE WHEN json_valid(o.payload_json) THEN o.payload_json ELSE '{}' END"
-    if query.strip():
-        token = f"%{query.strip().lower()}%"
-        clauses.append("(lower(o.payload_json) LIKE ? OR lower(o.source_record_id) LIKE ? OR lower(o.pair_key) LIKE ? OR lower(o.observation_id) LIKE ?)")
-        params.extend([token] * 4)
-    if source.strip():
-        clauses.append("o.source_database=?")
-        params.append(source.strip())
-    if source_type.strip():
-        clauses.append(f"lower(COALESCE(json_extract({safe_payload},'$.source_type'),'database'))=?")
-        params.append(source_type.strip().lower())
-    if journal.strip():
-        clauses.append(f"lower(COALESCE(json_extract({safe_payload},'$.journal'),'')) LIKE ?")
-        params.append(f"%{journal.strip().lower()}%")
-    clauses.append(
-        f"(COALESCE(json_extract({safe_payload},'$.data_profile'),'')<>'peptide_observation' OR "
-        f"lower(COALESCE(json_extract({safe_payload},'$.extraction_status'),'incomplete')) "
-        "IN ('completed','complete','done','已完成','抽取完成'))"
-    )
-    for field, values in (("evidence_tags", evidence_tags), ("antigen_evidence_tags", antigen_evidence_tags)):
-        selected = [str(value).strip().lower() for value in (values or []) if str(value).strip()]
-        if not selected:
-            continue
-        array_expr = f"CASE WHEN json_valid({safe_payload}) AND json_type({safe_payload},'$.{field}') IS NOT NULL THEN json_extract({safe_payload},'$.{field}') ELSE '[]' END"
-        tests = [
-            f"EXISTS (SELECT 1 FROM json_each({array_expr}) tag WHERE lower(CAST(tag.value AS TEXT))=?)"
-            for _ in selected
-        ]
-        joiner = " OR " if str(tag_match_mode or "all").lower() == "any" else " AND "
-        clauses.append("(" + joiner.join(tests) + ")")
-        params.extend(selected)
-    if antigen_class.strip():
-        clauses.append(
-            f"(json_extract({safe_payload},'$.antigen_class')=? OR "
-            f"json_extract({safe_payload},'$.provisional_class')=? OR "
-            f"json_extract({safe_payload},'$.confirmed_class')=?)"
-        )
-        params.extend([antigen_class.strip()] * 3)
-
-    selected_labels = [str(value).strip() for value in (label_keys or []) if str(value).strip()]
-    if selected_labels:
-        locator_values = {str(value).strip() for value in (label_locator_statuses or []) if str(value).strip()}
-        exclude_pending = "exclude_pending" in locator_values
-        locator_values.discard("exclude_pending")
-        rank = {"weak": 1, "medium": 2, "strong": 3}
-        ai_min = rank.get(str(label_ai_confidence_min or "").lower(), 0)
-        evidence_min = rank.get(str(label_evidence_strength_min or "").lower(), 0)
-        label_tests = []
-        for key in selected_labels:
-            label_clauses = [
-                "ld.label_key=?", "la.review_status IN ('suggested','confirmed','confirmed_metadata')",
-                "((la.subject_type='peptide_observation' AND la.subject_id=json_extract(" + safe_payload + ",'$.entity_id')) "
-                "OR (la.subject_type='formal_observation' AND la.subject_id=o.observation_id))",
-            ]
-            label_params: list[Any] = [key]
-            if not include_metadata_labels:
-                label_clauses.append("la.locator_status<>'metadata'")
-            if exclude_pending:
-                label_clauses.append("ld.label_key<>'evidence_pending'")
-            if locator_values:
-                label_clauses.append("la.locator_status IN (" + ",".join("?" for _ in locator_values) + ")")
-                label_params.extend(sorted(locator_values))
-            if ai_min:
-                label_clauses.append("CASE la.ai_confidence WHEN 'weak' THEN 1 WHEN 'medium' THEN 2 WHEN 'strong' THEN 3 ELSE 0 END>=?")
-                label_params.append(ai_min)
-            if evidence_min:
-                label_clauses.append("CASE la.evidence_strength WHEN 'weak' THEN 1 WHEN 'medium' THEN 2 WHEN 'strong' THEN 3 ELSE 0 END>=?")
-                label_params.append(evidence_min)
-            label_tests.append(
-                "EXISTS (SELECT 1 FROM label_assignments la JOIN label_definitions ld ON ld.label_id=la.label_id WHERE "
-                + " AND ".join(label_clauses) + ")"
-            )
-            params.extend(label_params)
-        joiner = " OR " if str(label_match_mode or "all").lower() == "any" else " AND "
-        clauses.append("(" + joiner.join(label_tests) + ")")
-    return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
-
-
-def _formal_observation_row(row: sqlite3.Row, label_assignments: dict[tuple[str, str], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
-    try:
-        payload = json.loads(row["payload_json"] or "{}")
-    except (TypeError, ValueError, json.JSONDecodeError):
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    record_source_type = str(payload.get("source_type") or "database")
-    entity_id = str(payload.get("entity_id") or "")
-    observation_id = str(row["observation_id"] or "")
-    labels = label_assignments or {}
-    record_tags = payload.get("evidence_tags") or []
-    antigen_tags = payload.get("antigen_evidence_tags") or []
-    return {
-        "observation_id": observation_id, "record_id": "",
-        "source_database": row["source_database"],
-        "source_table_or_view": row["source_table_or_view"] or "observations",
-        "source_record_id": row["source_record_id"] or payload.get("source_record_id", ""),
-        "dedup_pair_key": row["pair_key"] or payload.get("pair_key", ""),
-        "tcr_alpha_cdr3": payload.get("tcr_alpha_cdr3", ""),
-        "tcr_beta_cdr3": payload.get("tcr_beta_cdr3", ""),
-        "peptide": payload.get("peptide", ""), "mhc_allele": payload.get("mhc_allele", ""),
-        "binding_outcome_as_reported": payload.get("binding_outcome_as_reported", ""),
-        "source_reference": payload.get("source_reference", ""), "raw_file": payload.get("raw_file", ""),
-        "source_file_id": row["source_file_id"] or payload.get("source_file_id", ""),
-        "source_sha256": row["source_sha256"] or payload.get("source_sha256", ""),
-        "source_release": row["source_release"] or payload.get("source_release", ""),
-        "source_row_number": row["source_row_number"] or payload.get("source_row_number", ""),
-        "source_type": record_source_type, "journal": str(payload.get("journal") or ""),
-        "evidence_tags": record_tags if isinstance(record_tags, list) else [],
-        "evidence_ids": payload.get("evidence_ids") if isinstance(payload.get("evidence_ids"), list) else [],
-        "evidence_sources": payload.get("evidence_sources") if isinstance(payload.get("evidence_sources"), list) else [],
-        "antigen_class": str(payload.get("antigen_class") or ""),
-        "antigen_description": str(payload.get("antigen_description") or ""),
-        "antigen_evidence_tags": antigen_tags if isinstance(antigen_tags, list) else [],
-        "antigen_class_conflicts": payload.get("antigen_class_conflicts") if isinstance(payload.get("antigen_class_conflicts"), list) else [],
-        "validation_flags": payload.get("validation_flags") if isinstance(payload.get("validation_flags"), list) else [],
-        "review_status": "published", "published_at": row["published_at"], "version": row["version"],
-        "label_assignments": [
-            *labels.get(("peptide_observation", entity_id), []),
-            *labels.get(("formal_observation", observation_id), []),
-        ],
-    }
-
-
-def _search_observations_page_with_count(query: str = "", source: str = "", limit: int = 100,
-                                         offset: int = 0, source_type: str = "", journal: str = "",
-                                         evidence_tags: list[str] | None = None,
-                                         antigen_class: str = "",
-                                         antigen_evidence_tags: list[str] | None = None,
-                                         tag_match_mode: str = "all",
-                                         label_keys: list[str] | None = None,
-                                         label_match_mode: str = "all",
-                                         label_ai_confidence_min: str = "",
-                                         label_evidence_strength_min: str = "",
-                                         label_locator_statuses: list[str] | None = None,
-                                         include_metadata_labels: bool = True) -> dict[str, Any]:
-    where, params = _observation_sql_filter(
-        query, source, source_type, journal, evidence_tags, antigen_class,
-        antigen_evidence_tags, tag_match_mode, label_keys, label_match_mode,
-        label_ai_confidence_min, label_evidence_strength_min,
-        label_locator_statuses, include_metadata_labels,
-    )
-    conn = connect()
-    total = int(conn.execute(f"SELECT COUNT(*) FROM observations o {where}", tuple(params)).fetchone()[0])
-    rows = conn.execute(
-        f"SELECT o.* FROM observations o {where} ORDER BY o.published_at DESC,o.observation_id DESC LIMIT ? OFFSET ?",
-        tuple([*params, max(1, int(limit)), max(0, int(offset))]),
-    ).fetchall()
-    conn.close()
-    subjects: list[tuple[str, str]] = []
-    for row in rows:
-        try:
-            payload = json.loads(row["payload_json"] or "{}")
-        except (TypeError, ValueError, json.JSONDecodeError):
-            payload = {}
-        if payload.get("entity_id"):
-            subjects.append(("peptide_observation", str(payload["entity_id"])))
-        subjects.append(("formal_observation", str(row["observation_id"])))
-    labels = _label_assignments_for_subjects(subjects, include_suggested=True) if label_keys else {}
-    return {"rows": [_formal_observation_row(row, labels) for row in rows], "total_count": total}
-
-
-def _search_observations_legacy(query: str, source: str = "", limit: int = 100, offset: int = 0,
+def search_observations(query: str, source: str = "", limit: int = 100, offset: int = 0,
                         source_type: str = "", journal: str = "",
                         evidence_tags: list[str] | None = None,
                         antigen_class: str = "",
@@ -8157,124 +7957,121 @@ def search_literature_observation_page(query: str = "", source: str = "",
     when their formal observation exists, preventing the same paper result
     from appearing twice.
     """
-    candidate_where, candidate_params = _candidate_observation_sql_filter(
-        query, source, "literature", journal, evidence_tags, review_status,
-        antigen_class, antigen_evidence_tags, tag_match_mode, label_keys,
-        label_match_mode, label_ai_confidence_min, label_evidence_strength_min,
-        label_locator_statuses, include_metadata_labels,
+    candidate_result = search_candidate_observations_page(
+        query=query, source=source, limit=100000, offset=0,
+        source_type="literature", journal=journal,
+        evidence_tags=evidence_tags, review_status=review_status,
+        antigen_class=antigen_class,
+        antigen_evidence_tags=antigen_evidence_tags,
+        tag_match_mode=tag_match_mode,
+        label_keys=label_keys,
+        label_match_mode=label_match_mode,
+        label_ai_confidence_min=label_ai_confidence_min,
+        label_evidence_strength_min=label_evidence_strength_min,
+        label_locator_statuses=label_locator_statuses,
+        include_metadata_labels=include_metadata_labels,
     )
-    formal_where, formal_params = _observation_sql_filter(
-        query, source, "literature", journal, evidence_tags, antigen_class,
-        antigen_evidence_tags, tag_match_mode, label_keys, label_match_mode,
-        label_ai_confidence_min, label_evidence_strength_min,
-        label_locator_statuses, include_metadata_labels,
+    formal_rows = search_observations(
+        query=query, source=source, limit=100000, offset=0,
+        source_type="literature", journal=journal,
+        evidence_tags=evidence_tags, antigen_class=antigen_class,
+        antigen_evidence_tags=antigen_evidence_tags,
+        tag_match_mode=tag_match_mode,
+        label_keys=label_keys,
+        label_match_mode=label_match_mode,
+        label_ai_confidence_min=label_ai_confidence_min,
+        label_evidence_strength_min=label_evidence_strength_min,
+        label_locator_statuses=label_locator_statuses,
+        include_metadata_labels=include_metadata_labels,
     )
-    if review_status and review_status != "published":
-        formal_where = (formal_where + " AND " if formal_where else "WHERE ") + "0"
-    duplicate_predicate = ""
-    duplicate_params: list[Any] = []
-    if not review_status or review_status == "published":
-        duplicate_predicate = (
-            " AND NOT EXISTS (SELECT 1 FROM observations o "
-            "WHERE o.source_record_id=c.candidate_id)"
-        )
-    candidate_cte = (
-        "SELECT 'candidate' AS layer,c.candidate_id AS row_id,c.created_at AS sort_at,"
-        "c.candidate_id AS tie_id FROM candidate_observations c "
-        + candidate_where + duplicate_predicate
+    formal_source_ids = {
+        str(row.get("source_record_id") or "")
+        for row in formal_rows
+        if str(row.get("source_record_id") or "").strip()
+    }
+    combined = list(formal_rows)
+    for row in candidate_result.get("rows") or []:
+        candidate_id = str(row.get("candidate_id") or row.get("source_record_id") or "")
+        if candidate_id in formal_source_ids:
+            continue
+        combined.append(row)
+    if review_status:
+        combined = [
+            row for row in combined
+            if str(row.get("review_status") or "") == review_status
+        ]
+    combined.sort(
+        key=lambda row: str(row.get("published_at") or row.get("created_at") or ""),
+        reverse=True,
     )
-    formal_cte = (
-        "SELECT 'formal' AS layer,o.observation_id AS row_id,o.published_at AS sort_at,"
-        "o.observation_id AS tie_id FROM observations o " + formal_where
-    )
-    cte = "WITH matched AS (" + candidate_cte + " UNION ALL " + formal_cte + ") "
-    conn = connect()
-    total_params = [*candidate_params, *duplicate_params, *formal_params]
-    total = int(conn.execute(cte + "SELECT COUNT(*) FROM matched", tuple(total_params)).fetchone()[0])
-    page_keys = conn.execute(
-        cte + "SELECT layer,row_id FROM matched ORDER BY sort_at DESC,tie_id DESC,layer ASC LIMIT ? OFFSET ?",
-        tuple([*total_params, max(1, int(limit)), max(0, int(offset))]),
-    ).fetchall()
-    candidate_ids = [str(row["row_id"]) for row in page_keys if row["layer"] == "candidate"]
-    formal_ids = [str(row["row_id"]) for row in page_keys if row["layer"] == "formal"]
-    candidate_rows = {}
-    formal_rows = {}
-    if candidate_ids:
-        marks = ",".join("?" for _ in candidate_ids)
-        candidate_rows = {
-            str(row["candidate_id"]): row for row in conn.execute(
-                f"SELECT * FROM candidate_observations WHERE candidate_id IN ({marks})", tuple(candidate_ids),
-            ).fetchall()
-        }
-    if formal_ids:
-        marks = ",".join("?" for _ in formal_ids)
-        formal_rows = {
-            str(row["observation_id"]): row for row in conn.execute(
-                f"SELECT * FROM observations WHERE observation_id IN ({marks})", tuple(formal_ids),
-            ).fetchall()
-        }
-    conn.close()
-    page_rows = []
-    candidate_labels = {}
-    formal_labels = {}
-    if label_keys:
-        subjects = []
-        for row in candidate_rows.values():
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = {}
-            subjects.extend([
-                ("peptide_observation", str(payload.get("entity_id") or "")),
-                ("literature_candidate", str(row["candidate_id"])),
-            ])
-        for row in formal_rows.values():
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = {}
-            subjects.extend([
-                ("peptide_observation", str(payload.get("entity_id") or "")),
-                ("formal_observation", str(row["observation_id"])),
-            ])
-        all_labels = _label_assignments_for_subjects(subjects, include_suggested=True)
-        candidate_labels = all_labels
-        formal_labels = _label_assignments_for_subjects(subjects, include_suggested=True)
-    for key in page_keys:
-        row_id = str(key["row_id"])
-        if key["layer"] == "candidate":
-            item = _candidate_observation_local_row(candidate_rows[row_id])
-            if label_keys:
-                item["label_assignments"] = [
-                    *candidate_labels.get(("peptide_observation", str(item.get("entity_id") or "")), []),
-                    *candidate_labels.get(("literature_candidate", row_id), []),
-                ]
-            page_rows.append(item)
-        else:
-            page_rows.append(_formal_observation_row(formal_rows[row_id], formal_labels))
-    return {"rows": page_rows, "total_count": total}
+    total = len(combined)
+    start = max(0, int(offset))
+    end = start + max(1, int(limit))
+    return {"rows": combined[start:end], "total_count": total}
 
 
-def search_observations(query: str, source: str = "", limit: int = 100, offset: int = 0,
-                        source_type: str = "", journal: str = "",
-                        evidence_tags: list[str] | None = None,
-                        antigen_class: str = "",
-                        antigen_evidence_tags: list[str] | None = None,
-                        tag_match_mode: str = "all",
-                        label_keys: list[str] | None = None,
-                        label_match_mode: str = "all",
-                        label_ai_confidence_min: str = "",
-                        label_evidence_strength_min: str = "",
-                        label_locator_statuses: list[str] | None = None,
-                        include_metadata_labels: bool = True) -> list[dict[str, Any]]:
-    """搜索正式观察，保留旧 list 返回接口并复用 SQL 分页筛选。"""
-    result = _search_observations_page_with_count(
-        query, source, limit, offset, source_type, journal, evidence_tags,
-        antigen_class, antigen_evidence_tags, tag_match_mode, label_keys,
-        label_match_mode, label_ai_confidence_min, label_evidence_strength_min,
-        label_locator_statuses, include_metadata_labels,
+def search_master_all_sources_page(query: str = "", source: str = "",
+                                   limit: int = 100, offset: int = 0,
+                                   journal: str = "",
+                                   evidence_tags: list[str] | None = None,
+                                   review_status: str = "", antigen_class: str = "",
+                                   antigen_evidence_tags: list[str] | None = None,
+                                   tag_match_mode: str = "all",
+                                   label_keys: list[str] | None = None,
+                                   label_match_mode: str = "all",
+                                   label_ai_confidence_min: str = "",
+                                   label_evidence_strength_min: str = "",
+                                   label_locator_statuses: list[str] | None = None,
+                                   include_metadata_labels: bool = True) -> dict[str, Any]:
+    """Serve the master view's "all source types" choice from one merged stream.
+
+    Database rows live in the master CSV; literature rows live in SQLite. The
+    source-type selector must be a presentation detail, not force users to know
+    which physical store a row came from. When no specific source type is
+    requested, merge both stores so "all" really means all. Literature rows
+    (small, time-sorted) are placed before database rows; pagination and the
+    reported total are computed over the combined sequence.
+    """
+    literature_common = dict(
+        query=query, source=source, journal=journal,
+        review_status=review_status, antigen_class=antigen_class,
+        evidence_tags=evidence_tags, antigen_evidence_tags=antigen_evidence_tags,
+        tag_match_mode=tag_match_mode, label_keys=label_keys,
+        label_match_mode=label_match_mode,
+        label_ai_confidence_min=label_ai_confidence_min,
+        label_evidence_strength_min=label_evidence_strength_min,
+        label_locator_statuses=label_locator_statuses,
+        include_metadata_labels=include_metadata_labels,
     )
-    return result["rows"]
+    literature = search_literature_observation_page(
+        limit=100000, offset=0, **literature_common,
+    )
+    lit_rows = literature.get("rows") or []
+    lit_total = int(literature.get("total_count") or len(lit_rows))
+
+    database_common = dict(
+        source_type="database", journal=journal, antigen_class=antigen_class,
+        evidence_tags=evidence_tags, antigen_evidence_tags=antigen_evidence_tags,
+        tag_match_mode=tag_match_mode,
+    )
+    db_total = count_local_records("master", query, source, **database_common)
+
+    total = lit_total + int(db_total)
+    start = max(0, int(offset))
+    size = max(1, int(limit))
+    rows: list[dict[str, Any]] = []
+    if start < lit_total:
+        rows.extend(lit_rows[start:start + size])
+        remaining = size - len(rows)
+        if remaining > 0:
+            rows.extend(search_records(
+                query, source, limit=remaining, offset=0, **database_common,
+            ))
+    else:
+        rows.extend(search_records(
+            query, source, limit=size, offset=start - lit_total, **database_common,
+        ))
+    return {"rows": rows, "total_count": int(total)}
 
 
 def count_local_records(dataset: str, query: str = "", source: str = "",
@@ -8285,12 +8082,6 @@ def count_local_records(dataset: str, query: str = "", source: str = "",
                         tag_match_mode: str = "all") -> int:
     """Count records using the same filters as the local data browser."""
     dataset = str(dataset or "master")
-    if dataset == "observations":
-        result = _search_observations_page_with_count(
-            query, source, 1, 0, source_type, journal, evidence_tags,
-            antigen_class, antigen_evidence_tags, tag_match_mode,
-        )
-        return int(result.get("total_count") or 0)
     if dataset == "master":
         # Literature observations are stored in SQLite rather than the
         # imported master CSV.  Keep the dataset selector stable, but bridge
@@ -8306,31 +8097,88 @@ def count_local_records(dataset: str, query: str = "", source: str = "",
         if not any((query.strip(), source.strip(), source_type.strip(), journal.strip(),
                     evidence_tags, review_status.strip(), antigen_class.strip(),
                     antigen_evidence_tags)):
-            # Fast path for the default browser view.  Stream the CSV parser
-            # without retaining rows; physical line counting is incorrect for
-            # quoted fields that contain embedded newlines.
+            # Fast path for the default browser view.  Prefer the compact
+            # SQLite index (built by _ensure_master_record_index) over parsing
+            # the ~880 MB CSV; fall back to a streaming CSV count if unavailable.
+            try:
+                fast_conn = _ensure_master_record_index()
+                if fast_conn is not None:
+                    total = fast_conn.execute("SELECT COUNT(*) FROM master_records").fetchone()[0]
+                    fast_conn.close()
+                    return int(total)
+            except Exception:
+                pass
             with DATA.open("r", encoding="utf-8-sig", newline="") as handle:
                 return sum(1 for _ in csv.DictReader(handle))
-        index_conn = _ensure_master_record_index()
-        if index_conn is not None:
-            clauses, params = _master_index_filter(
-                index_conn, query, source, source_type, journal, antigen_class,
-                evidence_tags, antigen_evidence_tags, tag_match_mode,
-            )
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            row = index_conn.execute(
-                f"SELECT COUNT(*) AS count FROM master_records {where}", tuple(params)
-            ).fetchone()
-            index_conn.close()
-            return int(row["count"] or 0)
-        query_value = query.strip().lower()
+        # Use the same indexed table and the same LIKE-substring query semantics
+        # as search_records. Streaming the CSV for every keystroke took ~18s and
+        # made the browser feel frozen; the index answers in milliseconds. Count
+        # must agree with the rows search_records returns, so both apply the
+        # identical SQL clauses plus the same _tags_match post-filter.
+        idx_conn = None
+        try:
+            idx_conn = _ensure_master_record_index()
+        except Exception:
+            idx_conn = None
+        if idx_conn is not None:
+            try:
+                usecols = list(MASTER_INDEX_COLUMNS)
+                clauses: list[str] = []
+                params: list[Any] = []
+                if source.strip():
+                    clauses.append("source_database=?")
+                    params.append(source.strip())
+                if source_type.strip():
+                    clauses.append("source_type=?")
+                    params.append(source_type.strip())
+                if journal.strip():
+                    clauses.append("lower(journal) LIKE ?")
+                    params.append(f"%{journal.strip().lower()}%")
+                if antigen_class.strip():
+                    clauses.append("antigen_class=?")
+                    params.append(antigen_class.strip())
+                for field, requested in (("evidence_tags", evidence_tags), ("antigen_evidence_tags", antigen_evidence_tags)):
+                    requested_values = [str(tag).lower() for tag in (requested or []) if str(tag).strip()]
+                    if requested_values:
+                        tag_clauses = [f"lower({field}) LIKE ?" for _ in requested_values]
+                        joiner = " OR " if str(tag_match_mode or "all").lower() == "any" else " AND "
+                        clauses.append("(" + joiner.join(tag_clauses) + ")")
+                        params.extend(f"%{tag}%" for tag in requested_values)
+                query_value = query.strip().lower()
+                if query_value:
+                    token = f"%{query_value}%"
+                    clauses.append("(" + " OR ".join(f"lower({field}) LIKE ?" for field in usecols) + ")")
+                    params.extend([token] * len(usecols))
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                # Only fetch/parse tag columns when a tag filter is actually
+                # active; otherwise a plain COUNT(*) is far faster on 845k rows.
+                has_tag_filter = bool(
+                    [t for t in (evidence_tags or []) if str(t).strip()]
+                    or [t for t in (antigen_evidence_tags or []) if str(t).strip()]
+                )
+                if not has_tag_filter:
+                    total = idx_conn.execute(
+                        f"SELECT COUNT(*) FROM master_records {where}", tuple(params)
+                    ).fetchone()[0]
+                    return int(total)
+                check_cols = ",".join(["evidence_tags", "antigen_evidence_tags"])
+                cand_rows = idx_conn.execute(
+                    f"SELECT {check_cols} FROM master_records {where}", tuple(params)
+                ).fetchall()
+                total = sum(
+                    1 for row in cand_rows
+                    if _tags_match(evidence_tags, row["evidence_tags"], tag_match_mode)
+                    and _tags_match(antigen_evidence_tags, row["antigen_evidence_tags"], tag_match_mode)
+                )
+                return int(total)
+            except Exception:
+                pass
+            finally:
+                idx_conn.close()
+        # Fallback: stream the CSV if the index is unavailable.
         count = 0
-        usecols = [
-            "source_database", "source_table_or_view", "source_record_id", "dedup_pair_key",
-            "tcr_alpha_cdr3", "tcr_beta_cdr3", "peptide", "mhc_allele", "source_reference",
-            "binding_outcome_as_reported", "raw_file", "source_type", "journal", "evidence_tags",
-            "antigen_class", "antigen_description", "antigen_evidence_tags",
-        ]
+        usecols = list(MASTER_INDEX_COLUMNS)
+        query_value = query.strip().lower()
         with DATA.open("r", encoding="utf-8-sig", newline="") as handle:
             for raw in csv.DictReader(handle):
                 row = {key: str(raw.get(key, "") or "") for key in usecols}
@@ -8505,17 +8353,22 @@ def search_local_data_page(dataset: str, query: str = "", source: str = "",
             label_locator_statuses, include_metadata_labels,
         )
         return result
+    if dataset == "master" and not source_type.strip():
+        # "All source types" must include literature rows, not just the CSV.
+        # Merge the SQLite literature layer with the CSV database layer so the
+        # source-type selector is presentational and users need not know which
+        # physical store a record came from.
+        return search_master_all_sources_page(
+            query, source, limit, offset, journal, evidence_tags, review_status,
+            antigen_class, antigen_evidence_tags, tag_match_mode,
+            label_keys, label_match_mode, label_ai_confidence_min, label_evidence_strength_min,
+            label_locator_statuses, include_metadata_labels,
+        )
     if dataset == "imported":
         kwargs["review_status"] = review_status
         rows = search_imported_records(query, source, limit, offset, **kwargs)
     elif dataset == "observations":
-        return _search_observations_page_with_count(
-            query, source, limit, offset, source_type, journal, evidence_tags,
-            antigen_class, antigen_evidence_tags, tag_match_mode,
-            label_keys, label_match_mode, label_ai_confidence_min,
-            label_evidence_strength_min, label_locator_statuses,
-            include_metadata_labels,
-        )
+        rows = search_observations(query, source, limit, offset, **kwargs, **label_kwargs)
     elif dataset in {"literature", "literature_candidates"}:
         rows = search_literature_candidates_page(
             query, source, limit, offset, source_type or "literature", journal,
@@ -8540,6 +8393,9 @@ def search_local_data_page(dataset: str, query: str = "", source: str = "",
         return {"rows": result_rows, "total_count": total_override}
     else:
         rows = search_records(query, source, limit, offset, **kwargs)
+    if dataset == "observations" and label_keys:
+        all_rows = search_observations(query, source, 100000, 0, **kwargs, **label_kwargs)
+        return {"rows": rows, "total_count": len(all_rows)}
     try:
         fingerprint_path = DATA if dataset == "master" else DB
         fingerprint = fingerprint_path.stat().st_mtime_ns
@@ -10099,6 +9955,7 @@ def run_literature_pipeline(query: str, search_id: str | None = None,
                             data_profile: str = "peptide_observation",
                             download_open_access: bool = True,
                             create_extraction_task: bool = True,
+                            max_records: int = 1000,
                             processing_mode: str = "unprocessed",
                             candidate_ids: list[str] | None = None,
                             provider_name: str = "openai", model: str | None = None,
@@ -10130,7 +9987,7 @@ def run_literature_pipeline(query: str, search_id: str | None = None,
     result = harvest_literature(
         query_text,
         sources or ["pubmed", "europepmc", "crossref", "openalex"],
-        max_records=1000,
+        max_records=max(1, min(int(max_records or 1000), 1000)),
         continue_search=bool(search_id),
         download_open_access=bool(download_open_access),
         search_id=search_id,
@@ -10250,26 +10107,8 @@ def list_literature_candidates(search_id: str = "", status: str = "", limit: int
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(int(limit), 100000)))
     rows = conn.execute(f"SELECT c.* FROM literature_candidates c {where} ORDER BY c.year DESC, c.last_seen_at DESC LIMIT ?", tuple(params)).fetchall()
-    result = [dict(row) for row in rows]
-    if result:
-        ids = [str(item.get("candidate_id") or "") for item in result]
-        placeholders = ",".join("?" for _ in ids)
-        attachment_rows = conn.execute(
-            f"SELECT candidate_id, COUNT(*) AS discovered, "
-            f"SUM(CASE WHEN download_status='downloaded' THEN 1 ELSE 0 END) AS downloaded, "
-            f"SUM(CASE WHEN parse_status='parsed' THEN 1 ELSE 0 END) AS parsed, "
-            f"SUM(CASE WHEN parse_status='skipped' OR download_status='skipped' THEN 1 ELSE 0 END) AS skipped "
-            f"FROM literature_attachments WHERE candidate_id IN ({placeholders}) GROUP BY candidate_id", ids,
-        ).fetchall()
-        summaries = {str(row["candidate_id"]): {"discovered": int(row["discovered"] or 0),
-                                                  "downloaded": int(row["downloaded"] or 0),
-                                                  "parsed": int(row["parsed"] or 0),
-                                                  "skipped": int(row["skipped"] or 0)} for row in attachment_rows}
-        for item in result:
-            item["attachment_summary"] = summaries.get(str(item.get("candidate_id") or ""),
-                                                         {"discovered": 0, "downloaded": 0, "parsed": 0, "skipped": 0})
     conn.close()
-    return result
+    return [dict(row) for row in rows]
 
 
 def literature_processing_profile(profile: str | None = None) -> str:
@@ -10634,7 +10473,7 @@ def list_literature_labels(candidate_id: str = "", review_status: str = "", limi
 
 def _literature_cache_dir() -> Path:
     """Return a writable cache for downloaded papers beside the database."""
-    preferred = ROOT / "data" / "raw" / "literature_cache"
+    preferred = DATA_ROOT / "data" / "raw" / "literature_cache"
     try:
         preferred.mkdir(parents=True, exist_ok=True)
         probe = preferred / ".write_probe"
@@ -10943,336 +10782,6 @@ def _download_extension(url: str, content_type: str, content: bytes) -> str:
     return ".html"
 
 
-_ATTACHMENT_SUPPORTED_EXTENSIONS = {".pdf", ".xml", ".txt", ".html", ".htm", ".csv", ".tsv", ".xlsx"}
-_ATTACHMENT_MIME_EXTENSIONS = {
-    "application/pdf": ".pdf", "text/xml": ".xml", "application/xml": ".xml",
-    "text/plain": ".txt", "text/html": ".html", "text/csv": ".csv",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-}
-
-
-def _attachment_max_bytes() -> int:
-    try:
-        return max(1, int(os.getenv("TCR_PMHC_ATTACHMENT_MAX_BYTES", str(50 * 1024 * 1024))))
-    except (TypeError, ValueError):
-        return 50 * 1024 * 1024
-
-
-def attachment_extractability(name: str, content_type: str = "",
-                              size_bytes: int | None = None) -> dict[str, Any]:
-    """Decide whether an attachment is a supported, bounded text source."""
-    raw_name = str(name or "").split("?", 1)[0]
-    suffix = Path(raw_name).suffix.lower()
-    mime = str(content_type or "").split(";", 1)[0].strip().lower()
-    irrelevant = re.search(r"(?:copyright|license|licence|author.?response|peer.?review|reviewer|checklist|cover.?letter|conflict.?of.?interest)",
-                           Path(raw_name).stem, flags=re.IGNORECASE)
-    if irrelevant:
-        return {"extractable": False, "needs_extraction": False, "reason": "附件看起来是声明/审稿材料，不是数据补充", "max_bytes": _attachment_max_bytes()}
-    if suffix not in _ATTACHMENT_SUPPORTED_EXTENSIONS:
-        suffix = _ATTACHMENT_MIME_EXTENSIONS.get(mime, suffix)
-    limit = _attachment_max_bytes()
-    if size_bytes is not None and int(size_bytes) > limit:
-        return {"extractable": False, "needs_extraction": True, "reason": f"附件超过 {limit} 字节上限", "max_bytes": limit}
-    if suffix not in _ATTACHMENT_SUPPORTED_EXTENSIONS:
-        return {"extractable": False, "needs_extraction": True, "reason": "不支持的附件格式", "max_bytes": limit}
-    return {"extractable": True, "needs_extraction": True, "reason": "支持且值得抽取的文本附件", "max_bytes": limit, "extension": suffix}
-
-
-class _SupplementLinkParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.links: list[tuple[str, str]] = []
-        self._href = ""
-        self._text: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "a":
-            self._href = dict(attrs).get("href") or ""
-            self._text = []
-
-    def handle_data(self, data: str) -> None:
-        if self._href:
-            self._text.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "a" and self._href:
-            self.links.append((self._href, " ".join(self._text)))
-            self._href = ""
-            self._text = []
-
-
-def discover_literature_attachments(content: bytes | str, source_url: str,
-                                    candidate_id: str) -> list[dict[str, Any]]:
-    """Discover supplementary file references in JATS/XML or landing HTML."""
-    raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content or "")
-    base_url = str(source_url or "")
-    found: dict[str, dict[str, Any]] = {}
-    try:
-        root = _safe_xml_fromstring(raw)
-    except (ET.ParseError, ValueError):
-        root = None
-    if root is not None:
-        for element in root.iter():
-            tag = _xml_local_name(element.tag)
-            if tag not in {"supplementary-material", "media", "self-uri"}:
-                continue
-            attrs = {str(key).rsplit("}", 1)[-1].lower(): str(value or "") for key, value in element.attrib.items()}
-            href = attrs.get("href") or attrs.get("xlink:href") or attrs.get("src") or ""
-            if not href:
-                continue
-            url = urljoin(base_url, href.strip())
-            label = " ".join(" ".join(element.itertext()).split())
-            name = Path(urlparse(url).path).name or label
-            found.setdefault(url, {"candidate_id": str(candidate_id), "attachment_url": url,
-                                   "filename": name, "content_type": attrs.get("mimetype", ""),
-                                   "declared_bytes": None, "discovered_from": "jats"})
-    else:
-        parser = _SupplementLinkParser()
-        try:
-            parser.feed(raw)
-        except Exception:
-            parser.links = []
-        marker = re.compile(r"supplement|supporting.?information|additional.?file|data.?file|supplementary", re.I)
-        for href, label in parser.links:
-            if not href or not marker.search(f"{href} {label}"):
-                continue
-            url = urljoin(base_url, href.strip())
-            name = Path(urlparse(url).path).name or label.strip()
-            found.setdefault(url, {"candidate_id": str(candidate_id), "attachment_url": url,
-                                   "filename": name, "content_type": "", "declared_bytes": None,
-                                   "discovered_from": "html"})
-    return list(found.values())
-
-
-def parse_attachment_document(path: str, attachment_id: str,
-                              max_chars: int | None = 500000) -> dict[str, Any]:
-    """Parse a supported supplement into page-sized text with stable locators."""
-    file_path = Path(path)
-    eligibility = attachment_extractability(file_path.name, size_bytes=file_path.stat().st_size)
-    if not eligibility["extractable"]:
-        return {"text": "", "pages": [], "error": eligibility["reason"], "parse_status": "skipped"}
-    suffix = file_path.suffix.lower()
-    try:
-        if suffix == ".xlsx":
-            from openpyxl import load_workbook
-            workbook = load_workbook(file_path, read_only=True, data_only=True)
-            pages = []
-            parts = []
-            remaining = max_chars if max_chars and max_chars > 0 else 500000
-            for sheet in workbook.worksheets:
-                lines = []
-                for row_number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
-                    values = ["" if value is None else str(value) for value in row]
-                    line = "\t".join(values).rstrip()
-                    if line:
-                        lines.append(f"row {row_number}: {line}")
-                text = "\n".join(lines)[:remaining]
-                if text:
-                    locator = f"attachment {attachment_id} · sheet {sheet.title}"
-                    pages.append({"locator": locator, "text": text})
-                    parts.append(text)
-                    remaining -= len(text)
-                if remaining <= 0:
-                    break
-            workbook.close()
-            text = "\n".join(parts)
-        elif suffix in {".csv", ".tsv"}:
-            text_content = file_path.read_text(encoding="utf-8-sig", errors="replace")
-            delimiter = "\t" if suffix == ".tsv" else ","
-            rows = csv.reader(text_content.splitlines(), delimiter=delimiter)
-            lines = [f"row {index}: " + "\t".join(row) for index, row in enumerate(rows, start=1)]
-            text = "\n".join(lines)
-            if max_chars and max_chars > 0:
-                text = text[:max_chars]
-            pages = [{"locator": f"attachment {attachment_id} · rows 1-{len(lines)}", "text": text}] if text else []
-        else:
-            document = fetch_article_fulltext(str(file_path), max_chars=max_chars)
-            text = str(document.get("text") or "")
-            pages = [{"locator": f"attachment {attachment_id} · {page.get('locator', 'document')}",
-                      "text": str(page.get("text") or "")} for page in document.get("pages", [])]
-        return {"text": text, "pages": pages, "error": "", "parse_status": "parsed" if text.strip() else "empty"}
-    except Exception as exc:
-        return {"text": "", "pages": [], "error": str(exc)[:1000], "parse_status": "error"}
-
-
-def _upsert_literature_attachment(item: dict[str, Any]) -> str:
-    candidate_id = str(item.get("candidate_id") or "")
-    attachment_url = str(item.get("attachment_url") or "")
-    attachment_id = stable_id("att", f"{candidate_id}|{attachment_url}")
-    now = utc_now()
-    conn = connect()
-    conn.execute(
-        "INSERT INTO literature_attachments(attachment_id,candidate_id,attachment_url,filename,content_type,declared_bytes,discovered_from,created_at,updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(candidate_id,attachment_url) DO UPDATE SET "
-        "filename=CASE WHEN excluded.filename<>'' THEN excluded.filename ELSE literature_attachments.filename END, "
-        "content_type=CASE WHEN excluded.content_type<>'' THEN excluded.content_type ELSE literature_attachments.content_type END, "
-        "declared_bytes=COALESCE(excluded.declared_bytes,literature_attachments.declared_bytes), "
-        "discovered_from=excluded.discovered_from,updated_at=excluded.updated_at",
-        (attachment_id, candidate_id, attachment_url, str(item.get("filename") or ""),
-         str(item.get("content_type") or ""), item.get("declared_bytes"),
-         str(item.get("discovered_from") or ""), now, now),
-    )
-    row = conn.execute(
-        "SELECT attachment_id FROM literature_attachments WHERE candidate_id=? AND attachment_url=?",
-        (candidate_id, attachment_url),
-    ).fetchone()
-    conn.commit()
-    conn.close()
-    return str(row[0])
-
-
-def discover_and_download_literature_attachments(candidate_id: str, main_path: str,
-                                                  source_url: str,
-                                                  cancel_callback=None) -> dict[str, Any]:
-    """Discover, size-gate, stream-download, and register article supplements."""
-    summary = {"candidate_id": str(candidate_id), "discovered": 0, "downloaded": 0,
-               "skipped": 0, "failed": 0, "errors": []}
-    try:
-        payload = Path(main_path).read_bytes()
-        found = discover_literature_attachments(payload, source_url, candidate_id)
-    except Exception as exc:
-        summary["errors"].append(str(exc)[:500])
-        return summary
-    summary["discovered"] = len(found)
-    for item in found:
-        attachment_id = _upsert_literature_attachment(item)
-        conn = connect()
-        row = conn.execute("SELECT * FROM literature_attachments WHERE attachment_id=?", (attachment_id,)).fetchone()
-        conn.close()
-        if row and str(row["download_status"]) == "downloaded" and Path(str(row["local_path"] or "")).is_file():
-            summary["downloaded"] += 1
-            continue
-        preliminary = attachment_extractability(str(item.get("filename") or item["attachment_url"]),
-                                               str(item.get("content_type") or ""),
-                                               item.get("declared_bytes"))
-        if not preliminary["extractable"]:
-            conn = connect()
-            now = utc_now()
-            conn.execute("UPDATE literature_attachments SET download_status='skipped',parse_status='skipped',error=?,updated_at=? WHERE attachment_id=?",
-                         (preliminary["reason"], now, attachment_id))
-            conn.commit()
-            conn.close()
-            summary["skipped"] += 1
-            continue
-        response = None
-        temporary: Path | None = None
-        try:
-            if callable(cancel_callback) and cancel_callback():
-                raise DownloadCancelled("用户请求停止当前附件下载")
-            response = _download_request_with_cancel(
-                str(item["attachment_url"]), stream=True, timeout=60,
-                headers={"User-Agent": "Mozilla/5.0 TCR-pMHC-Workbench/1.0", "Accept": "*/*"},
-                cancel_callback=cancel_callback,
-            )
-            response.raise_for_status()
-            headers = getattr(response, "headers", {}) or {}
-            content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").split(";", 1)[0].strip()
-            try:
-                declared_bytes = int(headers.get("content-length") or headers.get("Content-Length") or 0) or None
-            except (TypeError, ValueError):
-                declared_bytes = None
-            filename = str(item.get("filename") or Path(urlparse(str(item["attachment_url"])).path).name)
-            gate = attachment_extractability(filename, content_type, declared_bytes)
-            conn = connect()
-            conn.execute("UPDATE literature_attachments SET filename=?,content_type=?,declared_bytes=?,updated_at=? WHERE attachment_id=?",
-                         (filename, content_type, declared_bytes, utc_now(), attachment_id))
-            conn.commit()
-            conn.close()
-            if not gate["extractable"]:
-                conn = connect()
-                conn.execute("UPDATE literature_attachments SET download_status='skipped',parse_status='skipped',error=?,updated_at=? WHERE attachment_id=?",
-                             (gate["reason"], utc_now(), attachment_id))
-                conn.commit()
-                conn.close()
-                summary["skipped"] += 1
-                continue
-            cache_dir = _literature_cache_dir()
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            extension = gate["extension"]
-            target = cache_dir / f"attachment_{attachment_id}{extension}"
-            temporary = target.with_suffix(target.suffix + ".part")
-            digest = hashlib.sha256()
-            byte_count = 0
-            with temporary.open("wb") as handle:
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if callable(cancel_callback) and cancel_callback():
-                        raise DownloadCancelled("用户请求停止当前附件下载")
-                    if not chunk:
-                        continue
-                    byte_count += len(chunk)
-                    if byte_count > _attachment_max_bytes():
-                        raise ValueError(f"附件超过 {_attachment_max_bytes()} 字节上限")
-                    digest.update(chunk)
-                    handle.write(chunk)
-            if byte_count == 0:
-                raise ValueError("附件下载内容为空")
-            target_tmp_check = attachment_extractability(filename, content_type, byte_count)
-            if not target_tmp_check["extractable"]:
-                raise ValueError(target_tmp_check["reason"])
-            temporary.replace(target)
-            now = utc_now()
-            conn = connect()
-            conn.execute(
-                "UPDATE literature_attachments SET filename=?,content_type=?,declared_bytes=?,downloaded_bytes=?,downloaded_sha256=?,local_path=?,download_status='downloaded',parse_status='pending',error='',updated_at=? WHERE attachment_id=?",
-                (filename, content_type, declared_bytes, byte_count, digest.hexdigest(), str(target), now, attachment_id),
-            )
-            conn.commit()
-            conn.close()
-            summary["downloaded"] += 1
-        except DownloadCancelled as exc:
-            summary["failed"] += 1
-            summary["errors"].append(str(exc))
-            conn = connect()
-            conn.execute("UPDATE literature_attachments SET download_status='cancelled',error=?,updated_at=? WHERE attachment_id=?",
-                         (str(exc)[:1000], utc_now(), attachment_id))
-            conn.commit()
-            conn.close()
-        except Exception as exc:
-            summary["failed"] += 1
-            summary["errors"].append(f"{item.get('filename') or item['attachment_url']}: {str(exc)[:300]}")
-            conn = connect()
-            conn.execute("UPDATE literature_attachments SET download_status='error',error=?,updated_at=? WHERE attachment_id=?",
-                         (str(exc)[:1000], utc_now(), attachment_id))
-            conn.commit()
-            conn.close()
-        finally:
-            if response is not None:
-                try:
-                    response.close()
-                except Exception:
-                    pass
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-    return summary
-
-
-def load_literature_attachment_documents(candidate_id: str) -> list[dict[str, Any]]:
-    """Return successfully parsed supplement pages with attachment provenance."""
-    conn = connect()
-    rows = conn.execute(
-        "SELECT * FROM literature_attachments WHERE candidate_id=? AND download_status='downloaded' ORDER BY created_at,attachment_id",
-        (str(candidate_id),),
-    ).fetchall()
-    conn.close()
-    documents = []
-    for row in rows:
-        path = str(row["local_path"] or "")
-        parsed = parse_attachment_document(path, str(row["attachment_id"])) if path and Path(path).is_file() else {
-            "pages": [], "parse_status": "error", "error": "附件文件缺失"}
-        conn = connect()
-        conn.execute("UPDATE literature_attachments SET parse_status=?,error=?,updated_at=? WHERE attachment_id=?",
-                     (parsed.get("parse_status") or "error", parsed.get("error") or "", utc_now(), row["attachment_id"]))
-        conn.commit()
-        conn.close()
-        if parsed.get("parse_status") != "parsed":
-            continue
-        for page in parsed.get("pages", []):
-            documents.append({**page, "attachment_id": str(row["attachment_id"]),
-                               "source_path": path, "source_url": str(row["attachment_url"]),
-                               "evidence_type": "downloaded_supplement"})
-    return documents
-
-
 def _persist_downloaded_evidence(candidate: dict[str, Any], local_path: Path,
                                  source_url: str) -> dict[str, Any]:
     """Index downloaded text into evidence_items and enrich label suggestions."""
@@ -11416,16 +10925,11 @@ def download_literature_candidate(candidate_id: str, include_abstract: bool = Fa
             )
             conn.commit()
         conn.close()
-        attachment_summary = discover_and_download_literature_attachments(
-            candidate_key, str(cached_path), str(record.get("fulltext_url") or ""),
-            cancel_callback=cancel_callback,
-        )
         return {
             **record,
             "download_status": "cached",
             "cache_hit": True,
             "downloaded_path": str(cached_path),
-            "attachment_summary": attachment_summary,
         }
 
     fulltext_url = str(record.get("fulltext_url") or "").strip()
@@ -11628,9 +11132,6 @@ def download_literature_candidate(candidate_id: str, include_abstract: bool = Fa
                     http_status=status_code, content_type=str(response.headers.get("content-type", "")),
                     started_at=attempt_started, finished_at=now, selected=True,
                 )
-                attachment_summary = discover_and_download_literature_attachments(
-                    candidate_key, str(target), source_url, cancel_callback=cancel_callback,
-                ) if source_kind == "fulltext" else {"discovered": 0, "downloaded": 0, "skipped": 0, "failed": 0}
                 return {
                     **record, "download_status": "downloaded", "downloaded_path": str(target),
                     "downloaded_sha256": digest, "downloaded_bytes": len(content),
@@ -11639,7 +11140,6 @@ def download_literature_candidate(candidate_id: str, include_abstract: bool = Fa
                     ), "source_url": source_url,
                     "fulltext_url": source_url,
                     "download_evidence_count": len(parsed.get("evidence", [])),
-                    "attachment_summary": attachment_summary,
                 }
             except DownloadCancelled:
                 _record_download_attempt(
@@ -12417,7 +11917,6 @@ def extract_literature_candidates(search_id: str, mode: str = "candidate",
                     source_url, study_id, mode, provider_name, model, base_url,
                     protocol=protocol, evidence_tags=evidence_tags,
                     reasoning_effort=reasoning_effort, data_profile=profile_key,
-                    supplement_candidate_id=candidate_key,
                     progress_callback=progress_callback,
                     # Both pause and stop are cooperative controls.  The
                     # provider receives them too, so an explicit pause can
@@ -12732,9 +12231,7 @@ def _xml_local_name(tag: Any) -> str:
 def _xml_document_pages(content: bytes, max_chars: int) -> tuple[str, list[dict[str, str]]]:
     """Extract bounded text with stable section/table/figure locators."""
     try:
-        root = _safe_xml_fromstring(content)
-    except ValueError:
-        raise
+        root = ET.fromstring(content)
     except (ET.ParseError, ValueError):
         text = re.sub(r"<[^>]+>", " ", content.decode("utf-8", errors="replace"))
         text = re.sub(r"\s+", " ", text).strip()[:max_chars]
@@ -12986,43 +12483,6 @@ def search_document_for_agent(arguments: dict[str, Any]) -> dict[str, Any]:
     return _document_agent_read_payload(arguments, search=True)
 
 
-def _document_max_bytes() -> int:
-    try:
-        return max(1, int(os.getenv("TCR_PMHC_DOCUMENT_MAX_BYTES", str(100 * 1024 * 1024))))
-    except (TypeError, ValueError):
-        return 100 * 1024 * 1024
-
-
-def _safe_xml_fromstring(content: bytes | str):
-    raw = content if isinstance(content, bytes) else str(content or "").encode("utf-8", errors="replace")
-    if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)\b", raw, flags=re.IGNORECASE):
-        raise ValueError("XML DOCTYPE/ENTITY 声明已拒绝")
-    return ET.fromstring(raw)
-
-
-def _read_bounded_response(response: Any, limit: int,
-                           cancel_callback: Any | None = None) -> bytes:
-    """Read a streamed response without buffering beyond the configured cap."""
-    chunks: list[bytes] = []
-    byte_count = 0
-    iterator = response.iter_content(chunk_size=64 * 1024) if callable(getattr(response, "iter_content", None)) else [response.content]
-    try:
-        for chunk in iterator:
-            if callable(cancel_callback) and cancel_callback():
-                raise DownloadCancelled("用户请求停止当前论文读取")
-            if not chunk:
-                continue
-            byte_count += len(chunk)
-            if byte_count > limit:
-                raise ValueError(f"文档超过 {limit} 字节上限，已拒绝抽取")
-            chunks.append(chunk)
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
-    return b"".join(chunks)
-
-
 def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
                            cancel_callback: Any | None = None) -> dict[str, Any]:
     """Load a document while preserving page/table locators.
@@ -13051,8 +12511,6 @@ def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
     if not path.is_absolute() and "://" not in str(path_or_url):
         path = ROOT / path
     if path.exists():
-        if path.stat().st_size > _document_max_bytes():
-            raise ValueError(f"文档超过 {_document_max_bytes()} 字节上限，已拒绝抽取")
         pages: list[dict[str, str]] = []
         text = ""
         raw_content = path.read_bytes()
@@ -13107,29 +12565,18 @@ def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
                 "ocr_used": bool(locals().get("ocr_used", False)),
                 "text_available": bool(text.strip())}
     response = _download_request_with_cancel(
-        path_or_url, cancel_callback=cancel_callback, timeout=30, stream=True,
+        path_or_url, cancel_callback=cancel_callback, timeout=30,
     )
     response.raise_for_status()
     check_cancel()
-    headers = getattr(response, "headers", {}) or {}
-    try:
-        declared_bytes = int(headers.get("content-length") or headers.get("Content-Length") or 0)
-    except (TypeError, ValueError):
-        declared_bytes = 0
-    if declared_bytes > _document_max_bytes():
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
-        raise ValueError(f"文档超过 {_document_max_bytes()} 字节上限，已拒绝抽取")
-    content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
-    content = _read_bounded_response(response, _document_max_bytes(), cancel_callback)
+    content_type = str(response.headers.get("content-type", "")).lower()
     is_pdf = "application/pdf" in content_type or str(path_or_url).lower().split("?", 1)[0].endswith(".pdf")
     if is_pdf:
         pages = []
         collected = 0
         try:
             from pypdf import PdfReader
-            for page_number, page in enumerate(PdfReader(BytesIO(content)).pages, start=1):
+            for page_number, page in enumerate(PdfReader(BytesIO(response.content)).pages, start=1):
                 check_cancel()
                 page_text = page.extract_text() or ""
                 remaining = None if document_limit is None else max(0, document_limit - collected)
@@ -13144,14 +12591,14 @@ def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
         except DownloadCancelled:
             raise
         except Exception:
-            fallback = content.decode("utf-8", errors="replace")
+            fallback = response.content.decode("utf-8", errors="replace")
             fallback = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", fallback, flags=re.IGNORECASE)
             fallback = re.sub(r"<[^>]+>", " ", fallback)
             fallback = re.sub(r"\s+", " ", fallback).strip()
             pages = [{"locator": "document (invalid PDF response)", "text": clip(fallback)}] if fallback else []
         ocr_used = False
-        if not pages and content.startswith(b"%PDF-"):
-            ocr_pages = _ocr_pdf_pages(content)
+        if not pages and response.content.startswith(b"%PDF-"):
+            ocr_pages = _ocr_pdf_pages(response.content)
             if ocr_pages:
                 pages = ocr_pages
                 ocr_used = True
@@ -13160,12 +12607,10 @@ def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
         return {"source": path_or_url, "text": clip(text), "locator": "remote_pdf",
                 "content_type": content_type, "pages": pages,
                 "ocr_used": ocr_used, "text_available": bool(text.strip())}
-    text = content.decode("utf-8", errors="replace")
-    if document_limit is not None:
-        text = text[:document_limit]
+    text = response.text if document_limit is None else response.text[:document_limit]
     if "xml" in content_type:
-        xml_limit = len(text) if document_limit is None else document_limit
-        text, pages = _xml_document_pages(content, max(1, xml_limit))
+        xml_limit = len(response.text) if document_limit is None else document_limit
+        text, pages = _xml_document_pages(response.content, max(1, xml_limit))
         check_cancel()
         return {"source": path_or_url, "text": text, "locator": "remote_xml",
                 "content_type": content_type, "pages": pages}
@@ -13265,6 +12710,8 @@ def _normalise_agent_output(output: dict[str, Any]) -> dict[str, Any]:
     """
     normalized = dict(output or {})
     normalized.setdefault("status", "needs_review")
+    normalized.setdefault("message", "")
+    normalized.setdefault("proposals", [])
     normalized.setdefault("conflicts", [])
     normalized.setdefault("score_suggestions", [])
     normalized.setdefault("label_suggestions", [])
@@ -13599,10 +13046,6 @@ class OpenAIProvider(Provider):
         # Keep a separate lifecycle callback so the UI can show that the
         # request is alive even when streaming is disabled.
         self._request_callback = None
-        self._active_request_id = ""
-        self._active_protocol = ""
-        self._active_input_chars = 0
-        self._active_attempt = 0
 
     @staticmethod
     def _read_request_timeout(default: float = 180.0) -> float:
@@ -13639,17 +13082,11 @@ class OpenAIProvider(Provider):
         if not callable(callback):
             return
         try:
-            payload = {
+            callback({
                 "state": str(state or "running"),
                 "elapsed_seconds": max(0, int(elapsed_seconds or 0)),
                 "detail": str(detail or ""),
-                "request_id": str(getattr(self, "_active_request_id", "") or ""),
-                "protocol": str(getattr(self, "_active_protocol", "") or ""),
-                "reasoning_effort": str(getattr(self, "reasoning_effort", "") or ""),
-                "input_chars": int(getattr(self, "_active_input_chars", 0) or 0),
-                "attempt": int(getattr(self, "_active_attempt", 0) or 0),
-            }
-            callback(payload)
+            })
         except Exception:
             # UI callbacks must never make a provider request fail.
             pass
@@ -13857,12 +13294,6 @@ class OpenAIProvider(Provider):
         timeout = max(1.0, float(self._request_timeout_seconds))
         result_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         started = time.monotonic()
-        self._active_request_id = f"req_{uuid.uuid4().hex[:16]}"
-        self._active_attempt = int(getattr(self, "_active_attempt", 0) or 0) + 1
-        try:
-            self._active_input_chars = len(json.dumps(payload, ensure_ascii=False, default=str))
-        except (TypeError, ValueError):
-            self._active_input_chars = 0
 
         def _worker() -> None:
             acquired = False
@@ -13958,20 +13389,15 @@ class OpenAIProvider(Provider):
         if pause_requested:
             raise ModelRequestPaused()
         if status == "paused":
-            self._notify_request("paused", int(time.monotonic() - started), "模型请求已暂停。")
             raise value if isinstance(value, BaseException) else ModelRequestPaused()
         if status == "timeout":
-            self._notify_request("failed", int(time.monotonic() - started), "模型请求达到本地 deadline。")
             raise value if isinstance(value, BaseException) else TimeoutError("model request lock timeout")
         if status == "error":
-            self._notify_request("failed", int(time.monotonic() - started), "模型请求返回错误。")
             raise value if isinstance(value, BaseException) else RuntimeError(str(value))
-        self._notify_request("completed", int(time.monotonic() - started), "模型请求完成。")
         return value
 
     def _call_optional_reasoning(self, method, payload: dict[str, Any], key: str):
         try:
-            self._active_protocol = str(key or "")
             request = self._optional_reasoning(payload, key)
             response = self._call_sdk_with_deadline(method, request)
             self.reasoning_applied = self.reasoning_effort != "auto"
@@ -14858,7 +14284,8 @@ class OpenAIProvider(Provider):
 def provider_from_name(name: str, base_url: str | None = None, protocol: str | None = None,
                        reasoning_effort: str | None = None) -> Provider:
     provider_id = str(name or "openai").strip().lower()
-    aliases = {"openai", "codebestie", "custom", "openai_official", "custom_compatible"}
+    aliases = {"openai", "codebestie", "custom", "openai_official", "custom_compatible",
+               "deepseek", "deepseek_official", "deepseek官方"}
     if provider_id in aliases:
         return OpenAIProvider(
             base_url=base_url, protocol=protocol, provider_id=provider_id,
@@ -15412,14 +14839,33 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
         base_url = stored_provider_config.get("base_url") or base_url
         protocol = stored_provider_config.get("protocol") or protocol
         reasoning_effort = stored_provider_config.get("reasoning_effort") or reasoning_effort
+    routing_mode = str(stored_provider_config.get("routing_mode") or "")
+    routing_models = stored_provider_config.get("routing_models")
+    if not isinstance(routing_models, dict):
+        routing_models = {}
+    caller_routing = payload.get("routing") if isinstance(payload.get("routing"), dict) else {}
+    if not routing_mode:
+        routing_mode = str(caller_routing.get("mode") or "")
+    if not routing_models and isinstance(caller_routing.get("models"), dict):
+        routing_models = dict(caller_routing["models"])
     payload["provider_config"] = {
         "provider_name": str(provider_name or "openai"),
         "model": str(model or ""),
         "base_url": str(base_url or ""),
         "protocol": str(protocol or "auto"),
         "reasoning_effort": str(reasoning_effort or "auto"),
+        "routing_mode": routing_mode,
+        "routing_models": dict(routing_models),
     }
     instruction = str(payload.get("instruction") or payload.get("task") or f"执行 TCR-pMHC 工作流：{task_type}")
+    # General Agent routing: choose a bundled skill from the request text when
+    # the caller did not pin one. Domain tools remain available in every skill.
+    if not str(payload.get("skill_id") or "").strip():
+        try:
+            from general_agent.skills import choose_skill
+            payload["skill_id"] = choose_skill(instruction, task_type)
+        except Exception:
+            payload["skill_id"] = "tcr-pmhc-workflow"
     # Fixed extraction stages still use the shared Harness, but expose no
     # tools and allow exactly one model turn. This keeps the request bounded
     # without creating a separate provider/session implementation.
@@ -15430,6 +14876,8 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
         "provider_name": provider_name, "model": model,
         "base_url": base_url, "protocol": protocol,
         "reasoning_effort": reasoning_effort,
+        "routing_mode": routing_mode,
+        "routing_models": dict(routing_models),
     }
     # Interactive Agent runs may expose tools, so they do not enter the
     # fixed extraction branch below. Create the parent run before invoking the
@@ -15448,18 +14896,21 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
     if document_mode:
         provider_id = str(provider_name or "").strip().lower()
         is_codebestie = provider_id in {"codebestie", "code bestie"}
-        # CodeBestie is an OpenAI-compatible relay. Its HTTP Responses tool
-        # continuation can remain pending until the proxy's 120-second read
-        # timeout, while the same conversation is supported by the standard
-        # Chat Completions tool format. Keep an explicit Responses choice
-        # respected, but make the default paper-agent path use the compatible
-        # transport instead of issuing a second request after a 524.
+        # CodeBestie serves the same models over both Responses and Chat
+        # Completions. Measured with gpt-6-luna on a 6000-char extraction:
+        # Responses ~60s (high) / ~106s (max); Chat Completions ~99s (high)
+        # and >116s read timeout (max). The user's stable Codex profile uses
+        # wire_api=responses, so default the paper-extraction path to Responses
+        # to stay inside the relay's 120-second read window. An explicit
+        # protocol choice is always respected.
         requested_protocol = str(protocol or "auto").strip().lower()
         if (
             is_codebestie
             and requested_protocol == "auto"
         ):
-            runtime_provider_config["protocol"] = "chat_completions"
+            runtime_provider_config["protocol"] = str(
+                os.getenv("TCR_PMHC_AGENT_EXTRACTION_PROTOCOL", "responses")
+            ).strip().lower()
         # A relay can hold a streaming connection without emitting a first
         # event while the model is reasoning. That becomes a false client-side
         # stream timeout even though a normal response could still complete.
@@ -15471,7 +14922,7 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
             not in {"0", "false", "no", "off"}
         )
         runtime_provider_config.update({
-            "request_timeout_seconds": _document_request_timeout_seconds(),
+            "request_timeout_seconds": 0.0,
             "output_token_limit": 3200,
             "stream": document_streaming,
             "pause_callback": pause_callback,
@@ -15485,18 +14936,39 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
     if not allow_runtime_tools:
         extraction_protocol = str(protocol or "auto").strip().lower()
         if extraction_protocol == "auto":
+            # Bounded paper extraction defaults to Responses, matching the
+            # user's stable Codex profile (wire_api=responses). Measured on
+            # gpt-6-luna: Responses ~60s vs Chat Completions ~99s at high, and
+            # Chat Completions + max exceeded the relay's 120s read window.
             extraction_protocol = str(
-                os.getenv("TCR_PMHC_AGENT_EXTRACTION_PROTOCOL", "chat_completions")
+                os.getenv("TCR_PMHC_AGENT_EXTRACTION_PROTOCOL", "responses")
             ).strip().lower()
         if extraction_protocol not in {"auto", "responses", "chat_completions"}:
-            extraction_protocol = "chat_completions"
+            extraction_protocol = "responses"
         extraction_reasoning = reasoning_effort
-        if not extraction_reasoning or str(extraction_reasoning).strip().lower() == "auto":
-            # Extraction is a bounded evidence-to-JSON pass. Hidden reasoning
-            # adds latency without improving the auditable fields; users can
-            # opt back in through the environment when a model needs it.
-            extraction_reasoning = os.getenv("TCR_PMHC_AGENT_EXTRACTION_REASONING", "none")
-        extraction_timeout = _document_request_timeout_seconds()
+        effort_value = str(extraction_reasoning or "").strip().lower()
+        if not effort_value or effort_value == "auto":
+            # Unset/auto reasoning resolves to a bounded default. High keeps
+            # extraction within the gateway window while still yielding good
+            # structured JSON; override through the environment if needed.
+            extraction_reasoning = os.getenv("TCR_PMHC_AGENT_EXTRACTION_REASONING", "high")
+        elif effort_value in {"max", "xhigh"}:
+            # Cap runaway reasoning for extraction. Measured on gpt-6-luna:
+            # Chat Completions + max timed out at ~116s; Responses + max took
+            # ~106s (too close to 120s). High completes in ~60-99s. Explicit
+            # none/minimal/low/medium/high choices are preserved.
+            extraction_reasoning = "high"
+        try:
+            # A compatible gateway may keep generating for longer than the
+            # local UI request interval. Never interrupt a model request just
+            # because it has been running for a fixed number of seconds;
+            # explicit pause/stop callbacks remain the cooperative interrupt
+            # path. Operators can still opt into a local deadline through the
+            # environment when diagnosing a stalled service.
+            default_timeout = "0"
+            extraction_timeout = float(os.getenv("TCR_PMHC_AGENT_REQUEST_TIMEOUT_SECONDS", default_timeout))
+        except (TypeError, ValueError):
+            extraction_timeout = 0.0
         try:
             extraction_output_tokens = int(os.getenv("TCR_PMHC_AGENT_OUTPUT_TOKENS", "1800"))
         except (TypeError, ValueError):
@@ -15504,10 +14976,9 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
         runtime_provider_config.update({
             "protocol": extraction_protocol,
             "reasoning_effort": extraction_reasoning,
-            # A finite default prevents a stalled gateway from occupying a
-            # batch forever. Operators can still set zero explicitly when a
-            # compatible gateway is known to require unlimited generation.
-            "request_timeout_seconds": extraction_timeout,
+            # Zero disables the local wall-clock cutoff. The request remains
+            # cancellable through the explicit pause/stop callbacks.
+            "request_timeout_seconds": 0.0 if extraction_timeout <= 0 else min(extraction_timeout, 1800.0),
             "output_token_limit": max(1400, min(extraction_output_tokens, 6000)),
             # A single bounded JSON response is more reliable for this fixed
             # extraction task than a stream that can be left open by a relay.
@@ -15581,20 +15052,6 @@ def run_agent(task_type: str, context: dict[str, Any], mode: str = "candidate",
     result.setdefault("score_suggestions", [])
     result.setdefault("conflicts", [])
     result.setdefault("needs_review", True)
-    if callable(cancel_callback) and cancel_callback():
-        result.update({
-            "status": "cancelled",
-            "cancelled": True,
-            "needs_review": True,
-            "message": "用户已停止当前任务；模型迟到响应未写入候选表。",
-            "proposal_ids": [], "label_assignment_ids": [], "score_proposal_ids": [],
-        })
-        finish_run(run_id, "cancelled", result, result["message"])
-        _emit_agent_event(progress_callback, {
-            "stage": "cancelled", "title": "迟到响应已丢弃",
-            "detail": result["message"], "status": "cancelled", "run_id": run_id,
-        })
-        return result
     # Document extraction can use several bounded model passes under one
     # parent run.  Defer persistence until the caller has merged those pass
     # results so identical fields can share evidence and conflicting values
@@ -16097,6 +15554,11 @@ def run_natural_language_task(instruction: str, mode: str = "candidate",
         ).strip().lower()
         if requested_mode not in {"unprocessed", "retry", "all"}:
             requested_mode = "unprocessed"
+        requested_count = plan.get("max_records") or extract_requested_paper_count(instruction)
+        max_records = max(1, min(int(requested_count or 1000), 1000))
+        create_extraction_task = plan.get("create_extraction_task")
+        if create_extraction_task is None:
+            create_extraction_task = max_records > 1
         run_id = create_run(
             "literature_pipeline", mode, provider_name, model, query,
             conversation_id=conversation_id, skill_id="tcr_pmhc_workflow", phase="search",
@@ -16107,7 +15569,8 @@ def run_natural_language_task(instruction: str, mode: str = "candidate",
             result = run_literature_pipeline(
                 query, sources=["pubmed", "europepmc", "crossref", "openalex"],
                 data_profile=profile_key, download_open_access=True,
-                create_extraction_task=True, processing_mode=requested_mode,
+                create_extraction_task=bool(create_extraction_task),
+                max_records=max_records, processing_mode=requested_mode,
                 provider_name=provider_name, model=model, base_url=base_url,
                 protocol=protocol, reasoning_effort=reasoning_effort,
                 conversation_id=conversation_id, parent_run_id=run_id,
@@ -16162,9 +15625,10 @@ def run_natural_language_task(instruction: str, mode: str = "candidate",
         })
         _emit_agent_event(progress_callback, {"stage": "search", "title": "跨库检索文献", "detail": "正在访问 PubMed、Europe PMC、Crossref、OpenAlex", "status": "running"})
         run_id = create_run("search_literature", mode, provider_name, model, query)
+        search_limit = max(1, min(int(plan.get("max_records") or extract_requested_paper_count(instruction) or 1000), 1000))
         try:
             result = harvest_literature(
-                query, ["pubmed", "europepmc", "crossref", "openalex"], 1000,
+                query, ["pubmed", "europepmc", "crossref", "openalex"], search_limit,
                 continue_search=continue_search,
                 progress_callback=progress_callback,
                 pause_callback=pause_callback,
@@ -16855,11 +16319,13 @@ def run_natural_language_plan(instruction: str, provider_name: str = "openai",
             route["rationale"] = local_hint.get("rationale", route.get("rationale", ""))
         local_context = _read_plan_context()
         prompt = (
-            "请为下面的 TCR-pMHC 数据工作任务制定 Codex 风格的可执行计划。当前只做计划，允许参考所给的"
+            "请为下面的科研工作台任务制定 Codex 风格的可执行计划。当前只做计划，允许参考所给的"
             "本地元数据摘要，但绝不读取论文原文、执行网络检索、调用工作工具、写入正式数据或进行审核操作。"
+            "计划确认后每一步会交给通用 Agent（具备网页检索、文件读写、表格/文档读取、报告/图表导出、脚本运行及领域工具）执行，"
+            "因此 title 和 detail 必须写成自包含、可直接照做的自然语言说明，明确每一步要产出什么。"
             "只输出 JSON，不要 Markdown 代码块。JSON 必须包含："
             "summary（任务理解）、steps（数组；每项含 id、title、detail、action、arguments、depends_on、inputs、outputs、requires_review）。"
-            "action 只能是 search_all、search_literature、literature_pipeline、filter_literature、queue_literature、extract_literature、search_local、compare_observations、find_tumor_antigens、"
+            "action 只作为步骤类型标签（执行时供通用 Agent 选择工具参考），只能是 search_all、search_literature、literature_pipeline、filter_literature、queue_literature、extract_literature、search_local、compare_observations、find_tumor_antigens、"
             "extract_candidate_fields、propose_score_components、list_labels、list_label_assignments、list_evidence、list_studies、list_tasks、list_candidates、list_proposals、list_scores、list_import_batches、list_import_records、list_plans、general_question、inspect_local、review_checkpoint，或 review_action 及其受控子动作；"
             "review_action 必须在 arguments.action 中明确填写 preview_import、import_file、review_import、publish_import、merge_pair_evidence、"
             "review_candidate_observation、confirm_candidate_classification、publish_candidate_observation、approve_field_proposal、publish_field_proposal、"
@@ -17205,19 +16671,50 @@ def _execute_plan_step(step: dict[str, Any], instruction: str, plan_text: str,
                        progress_callback=None,
                        pause_callback=None,
                        cancel_callback=None) -> dict[str, Any]:
-    """Execute one allow-listed plan action or record a read/review checkpoint."""
+    """Execute one confirmed plan step through the General Agent tool loop.
+
+    Plan mode keeps its review/approval UI and its per-step pause/resume model,
+    but every executable step now runs on the same General Agent (AgentRuntime)
+    used by ordinary conversation.  The old controlled ``run_natural_language_task``
+    route is no longer the execution engine, so a step can use any of the 73
+    tools (web, files, reports, charts, code and domain tools) instead of the
+    small action whitelist.  Write operations are still gated by the Agent's
+    L1/L2/L3 tool permissions.  Pure read/review checkpoints stay deterministic.
+    """
     action = str(step.get("action") or "").strip()
     if action == "inspect_local":
         return {"status": "checkpoint", "message": "已读取本地数据库元数据；未修改正式数据。", "local_context": _read_plan_context()}
     if action == "review_checkpoint" or not action:
         return {"status": "checkpoint", "message": "已到达人工审核节点；正式数据仍未自动发布。", "needs_review": True}
-    if action not in PLAN_ACTIONS and action not in REVIEW_ACTIONS:
-        raise ValueError(f"计划包含不支持的动作：{action}")
-    return run_natural_language_task(
-        instruction, mode, provider_name, model, base_url, protocol,
+
+    # Build a precise, self-contained instruction for this single step so the
+    # General Agent can act without guessing what the step meant.
+    title = str(step.get("title") or "").strip()
+    detail = str(step.get("detail") or "").strip()
+    arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
+    parts = [f"请执行已确认计划中的这一步：{title or action}。"]
+    if action:
+        parts.append(f"步骤类型（供选择工具参考）：{action}")
+    if detail:
+        parts.append(f"步骤说明：{detail}")
+    if arguments:
+        parts.append("步骤参数：" + json.dumps(arguments, ensure_ascii=False))
+    parts.append(f"整体任务背景：{str(instruction or '').strip()}")
+    step_instruction = "\n".join(parts)
+
+    # Carry the approved plan and the step context into the Agent so it can
+    # see the approval boundary and the user's original intent.
+    step_context: dict[str, Any] = {
+        "approved_plan": str(plan_text or "").strip(),
+        "plan_step": dict(step),
+        "planning_mode": True,
+    }
+    return run_agent(
+        "general_agent",
+        {"instruction": step_instruction, **step_context},
+        mode, provider_name, model,
+        base_url=base_url, protocol=protocol,
         reasoning_effort=reasoning_effort,
-        route_plan=_plan_step_route(route_plan, step),
-        approved_plan_text=plan_text,
         progress_callback=progress_callback,
         pause_callback=pause_callback,
         cancel_callback=cancel_callback,
@@ -17431,7 +16928,7 @@ def _document_model_chunk_chars() -> int:
         # and evidence locators are never discarded.
         value = int(os.getenv("TCR_PMHC_AGENT_CHUNK_CHARS", "6000"))
     except (TypeError, ValueError):
-        value = 6000
+        value = 16000
     return max(3000, min(value, 80000))
 
 
@@ -17952,60 +17449,17 @@ def _document_retry_split_enabled() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
-def _document_request_timeout_seconds() -> float:
-    """Return the per-provider-request deadline for document extraction."""
-    try:
-        value = float(os.getenv("TCR_PMHC_AGENT_REQUEST_TIMEOUT_SECONDS", "240"))
-    except (TypeError, ValueError):
-        value = 240.0
-    if value <= 0:
-        return 0.0
-    return max(15.0, min(value, 1800.0))
-
-
-def _retry_backoff_seconds(attempt: int, retry_after: str | float | None = None,
-                           random_value: float | None = None) -> float:
-    """Return capped exponential backoff with optional provider guidance."""
-    try:
-        if retry_after is not None and str(retry_after).strip():
-            return min(30.0, max(0.0, float(retry_after)))
-    except (TypeError, ValueError):
-        pass
-    index = max(1, int(attempt))
-    base = min(30.0, 2.0 * (2 ** (index - 1)))
-    jitter = random.random() if random_value is None else max(0.0, min(1.0, float(random_value)))
-    return min(30.0, base + base * 0.25 * jitter)
-
-
-def _retry_after_from_error(error: Exception) -> str:
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None) if response is not None else None
-    if not headers:
-        return ""
-    return str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
-
-
-def _next_reasoning_effort(value: str | None) -> str:
-    """Lower reasoning cost one step after a transient model failure."""
-    order = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
-    current = str(value or "auto").strip().lower()
-    try:
-        index = order.index(current)
-    except ValueError:
-        return current
-    return order[min(index + 1, len(order) - 1)]
-
-
 def _document_max_seconds() -> int:
     """Return an optional wall-clock budget for one document extraction.
 
-    The default is 30 minutes. Set the environment variable to zero when an
-    operator explicitly wants an unlimited operational deadline.
+    The default is unlimited: a slow paper should be accelerated by smaller
+    direct model passes, not silently stopped.  Set the environment variable
+    only when an operator wants an explicit operational deadline.
     """
     try:
-        value = int(os.getenv("TCR_PMHC_AGENT_MAX_DOCUMENT_SECONDS", "1800"))
+        value = int(os.getenv("TCR_PMHC_AGENT_MAX_DOCUMENT_SECONDS", "0"))
     except (TypeError, ValueError):
-        value = 1800
+        value = 0
     return max(0, min(value, 7200))
 
 
@@ -18194,7 +17648,13 @@ def _is_retryable_model_error(error: Exception) -> bool:
 
 
 def _is_inflight_model_error(error: Exception) -> bool:
-    """Detect a timeout caused by an earlier SDK request still running."""
+    """Detect a timeout caused by an earlier SDK request still running.
+
+    Only local SDK/deadline markers belong here. A Cloudflare 524 (gateway
+    read timeout) is a *provider* failure: the SDK call has already returned,
+    so it must fall through to the retryable branch and be retried with a
+    smaller context instead of pausing immediately with zero retries.
+    """
     text = str(error or "").lower()
     return (
         "still in flight" in text
@@ -18202,11 +17662,6 @@ def _is_inflight_model_error(error: Exception) -> bool:
         or "still running" in text
         or "previous sdk call" in text
         or "blocked: previous" in text
-        # Cloudflare 524 means the proxy stopped waiting for the origin. The
-        # origin may still be generating, so resubmitting the same payload can
-        # create duplicate in-flight work and consume another account slot.
-        or "origin_response_timeout" in text
-        or "error 524" in text
     )
 
 
@@ -19389,8 +18844,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                                             pause_callback: Any | None = None,
                                             cancel_callback: Any | None = None,
                                             resume_run_id: str | None = None,
-                                            conversation_id: str = "",
-                                            supplement_candidate_id: str = "") -> dict[str, Any]:
+                                            conversation_id: str = "") -> dict[str, Any]:
     """Create page-level evidence, ask the Agent to extract fields, and save candidates."""
     profile = literature_data_profile(data_profile)
     profile_key = str(profile["key"])
@@ -19449,14 +18903,6 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
         document = fetch_article_fulltext(
             resolved_reference, max_chars=None, cancel_callback=cancel_callback,
         )
-        if supplement_candidate_id:
-            supplement_pages = load_literature_attachment_documents(supplement_candidate_id)
-            if supplement_pages:
-                document.setdefault("pages", []).extend(supplement_pages)
-                document["text"] = str(document.get("text") or "") + "\n\n" + "\n\n".join(
-                    f"{page.get('locator', 'supplement')}: {page.get('text', '')}"
-                    for page in supplement_pages
-                )
         run_id = create_run("extract_candidate_fields", mode, provider_name, model, study_id,
                             data_profile=profile_key, conversation_id=str(conversation_id or ""))
     else:
@@ -19502,17 +18948,15 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 locator = f"{base_locator}; characters {offset + 1}-{end_offset}"
                 evidence_id = save_evidence(
                     study_id,
-                    str(page.get("evidence_type") or "paper_page"),
-                    str(page.get("source_path") or (original_reference if is_local else "")),
-                    str(page.get("source_url") or (resolved_reference if not is_local else "")),
+                    "paper_page",
+                    original_reference if is_local else "",
+                    resolved_reference if not is_local else "",
                     locator,
                     quote,
                     run_id,
                     evidence_tags,
-                    locator_status="supplement" if str(page.get("evidence_type") or "") == "downloaded_supplement" else "fulltext",
                 )
-                evidence.append({"evidence_id": evidence_id, "locator": locator, "quote": quote,
-                                 "evidence_type": str(page.get("evidence_type") or "paper_page")})
+                evidence.append({"evidence_id": evidence_id, "locator": locator, "quote": quote})
                 if callable(progress_callback) and len(evidence) % 25 == 0:
                     _emit_agent_event(progress_callback, {
                         "stage": "evidence", "title": "保存原文证据",
@@ -19821,6 +19265,11 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
             })
             chunk_context = dict(base_context)
             chunk_context["evidence"] = chunk
+            # The evidence actually submitted to the model on this block.
+            # On a gateway timeout it is replaced by a compacted version so
+            # the retry really sends less text, while ``chunk`` stays intact
+            # for checkpoint keys and evidence IDs.
+            request_evidence = chunk
             chunk_context["evidence_block"] = {
                 "number": chunk_number, "remaining_blocks": len(work_queue),
                 "evidence_ids": chunk_ids,
@@ -19875,7 +19324,6 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 if isinstance(value, dict) and str(key) in {spec["key"] for spec in stage_specs}
             } if isinstance(checkpoint_entry, dict) else {}
             reconnect_count = 0
-            stage_reasoning_effort = reasoning_effort
             chunk_cancelled = False
             while True:
                 if callable(cancel_callback) and cancel_callback():
@@ -19936,7 +19384,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                                 "proposed_value": str(value or "")[:320],
                             })
                         prior_proposals = compact_prior[-36:]
-                        stage_request_evidence = chunk
+                        stage_request_evidence = request_evidence
                         stage_paper_context = ""
                         if stage_index > 1:
                             # Later stages do not need every page and every
@@ -19959,7 +19407,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                             # rereading duplicate JSON before it can answer.
                             prior_proposals = identity_rows[:8]
                             stage_request_evidence, stage_paper_context = _stage_entity_evidence(
-                                chunk, prior_proposals, max_chars=1800,
+                                request_evidence, prior_proposals, max_chars=1800,
                             )
                         stage_context = {
                             "scope": chunk_context.get("scope"),
@@ -20024,7 +19472,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                         stage_result = run_agent(
                             task_type="extract_candidate_fields", context=stage_context, mode=mode,
                             provider_name=provider_name, model=model, base_url=base_url, protocol=protocol,
-                            existing_run_id=run_id, reasoning_effort=stage_reasoning_effort,
+                            existing_run_id=run_id, reasoning_effort=reasoning_effort,
                             progress_callback=progress_callback, allow_runtime_tools=False,
                             persist_result=False, pause_callback=pause_callback,
                             cancel_callback=cancel_callback,
@@ -20222,7 +19670,8 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                                 int(_document_model_chunk_chars() * (0.68 ** reconnect_count)),
                             )
                             retry_evidence, _ = _compact_document_evidence(chunk, retry_limit)
-                            chunk_context["evidence"] = retry_evidence or chunk
+                            request_evidence = retry_evidence or request_evidence
+                            chunk_context["evidence"] = request_evidence
                             chunk_context["evidence_block"] = {
                                 **dict(chunk_context.get("evidence_block") or {}),
                                 "retry": reconnect_count,
@@ -20236,17 +19685,12 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                                 "bad gateway", "502", "503", "504", "rate_limit_error", "429",
                             ))
                             retry_title = "服务暂时繁忙，正在重新连接" if overloaded else "模型请求超时，正在重新连接"
-                            next_reasoning_effort = _next_reasoning_effort(stage_reasoning_effort)
-                            reasoning_detail = ""
-                            if next_reasoning_effort != stage_reasoning_effort and next_reasoning_effort not in {"auto", ""}:
-                                reasoning_detail = f"；推理档从 {stage_reasoning_effort or 'auto'} 降为 {next_reasoning_effort}"
-                                stage_reasoning_effort = next_reasoning_effort
                             retry_detail = (
                                 f"服务商暂时繁忙；重新连接 {reconnect_count}/{timeout_reconnect_limit}，"
-                                f"保留当前证据块并退避后重试{reasoning_detail}。"
+                                f"保留当前证据块并退避后重试。"
                                 if overloaded else
                                 f"当前证据块请求超时；重新连接 {reconnect_count}/{timeout_reconnect_limit}，"
-                                f"使用更小上下文重试，不拆分证据块{reasoning_detail}。"
+                                f"使用更小上下文重试，不拆分证据块。"
                             )
                             _emit_agent_event(progress_callback, {
                                 "stage": "model", "title": retry_title,
@@ -20261,15 +19705,10 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                             # provider client already has a bounded timeout;
                             # this short cooldown is only for releasing a
                             # gateway slot after a timed-out request.
-                            retry_after = _retry_after_from_error(exc)
-                            backoff_seconds = _retry_backoff_seconds(reconnect_count, retry_after=retry_after)
+                            backoff_seconds = min(8, 2 * reconnect_count)
                             _emit_agent_event(progress_callback, {
                                 "stage": "model", "title": "等待服务商释放请求",
-                                "detail": (
-                                    f"按服务商 Retry-After 退避 {backoff_seconds:g} 秒后重试当前证据块。"
-                                    if retry_after else
-                                    f"指数退避 {backoff_seconds:g} 秒后重试当前证据块。"
-                                ),
+                                "detail": f"退避 {backoff_seconds} 秒后重试当前证据块。",
                                 "status": "running", "run_id": run_id,
                             })
                             # Keep the stop button responsive while waiting for
@@ -20524,6 +19963,87 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
     finally:
         with _ACTIVE_DOCUMENT_RUNS_LOCK:
             _ACTIVE_DOCUMENT_RUNS.discard(str(run_id))
+
+
+def record_model_usage(run_id: str, provider: str, model: str, usage: dict[str, Any],
+                       *, route: str = "manual", conversation_id: str = "",
+                       tokens_estimated: bool = False, note: str = "",
+                       metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Persist one model turn's token usage and estimated cost."""
+    from general_agent import model_router
+    usage = dict(usage or {})
+    cost = model_router.estimate_cost(usage, model)
+    row = {
+        "usage_id": stable_id("usage", f"{run_id}|{model}|{time.time_ns()}"),
+        "run_id": str(run_id or ""),
+        "conversation_id": str(conversation_id or ""),
+        "provider": str(provider or ""),
+        "model": str(model or ""),
+        "route": str(route or "manual"),
+        "input_tokens": int(usage.get("input_tokens", 0) or 0),
+        "output_tokens": int(usage.get("output_tokens", 0) or 0),
+        "total_tokens": int(usage.get("total_tokens", 0) or 0),
+        "cached_tokens": int(usage.get("cached_tokens", 0) or 0),
+        "estimated_cost": float(cost.get("estimated_cost", 0) or 0),
+        "currency": str(cost.get("currency") or "CNY"),
+        "tokens_estimated": int(bool(tokens_estimated)),
+        "note": str(note or cost.get("note") or ""),
+        "created_at": utc_now(),
+    }
+    conn = connect()
+    conn.execute(
+        """INSERT INTO model_usage(usage_id,run_id,conversation_id,provider,model,route,
+               input_tokens,output_tokens,total_tokens,cached_tokens,estimated_cost,currency,
+               tokens_estimated,note,created_at,metadata_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            row["usage_id"], row["run_id"], row["conversation_id"], row["provider"],
+            row["model"], row["route"], row["input_tokens"], row["output_tokens"],
+            row["total_tokens"], row["cached_tokens"], row["estimated_cost"], row["currency"],
+            row["tokens_estimated"], row["note"], row["created_at"],
+            json.dumps(metadata or {}, ensure_ascii=False, default=str),
+        ),
+    )
+    conn.commit()
+    return row
+
+
+def list_model_usage(limit: int = 50, run_id: str = "") -> list[dict[str, Any]]:
+    conn = connect()
+    if str(run_id or "").strip():
+        rows = conn.execute(
+            "SELECT * FROM model_usage WHERE run_id=? ORDER BY created_at DESC LIMIT ?",
+            (str(run_id), max(1, min(int(limit or 50), 500))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM model_usage ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(int(limit or 50), 500)),),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def model_usage_summary(run_id: str = "") -> dict[str, Any]:
+    conn = connect()
+    where = "WHERE run_id=?" if str(run_id or "").strip() else ""
+    params = (str(run_id),) if where else ()
+    row = conn.execute(
+        f"""SELECT COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS input_tokens,
+                   COALESCE(SUM(output_tokens),0) AS output_tokens,
+                   COALESCE(SUM(total_tokens),0) AS total_tokens,
+                   COALESCE(SUM(estimated_cost),0) AS estimated_cost
+            FROM model_usage {where}""",
+        params,
+    ).fetchone()
+    result = dict(row) if row else {}
+    result.setdefault("calls", 0)
+    result.setdefault("input_tokens", 0)
+    result.setdefault("output_tokens", 0)
+    result.setdefault("total_tokens", 0)
+    result.setdefault("estimated_cost", 0)
+    result["currency"] = "CNY"
+    result["note"] = "单价为可配置的估算值，非账单"
+    return result
 
 
 def get_agent_tool_schemas() -> list[dict[str, Any]]:

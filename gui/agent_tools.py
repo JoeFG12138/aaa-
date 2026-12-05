@@ -9,8 +9,130 @@ eventual API service.
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
+
+_APP_ROOT = Path(__file__).resolve().parents[1]
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+
+RATE_LIMIT_PATH = _APP_ROOT / "data" / "tool_limits.json"
+DEFAULT_RATE_LIMITS: dict[str, dict[str, int]] = {
+    "*": {"calls": 120, "window": 60, "concurrency": 8},
+    "web_search": {"calls": 30, "window": 60, "concurrency": 3},
+    "web_fetch": {"calls": 30, "window": 60, "concurrency": 3},
+    "execute_command": {"calls": 10, "window": 60, "concurrency": 2},
+    "run_python_script": {"calls": 10, "window": 60, "concurrency": 2},
+    "run_tests": {"calls": 6, "window": 60, "concurrency": 2},
+    "peptide_literature_pipeline": {"calls": 3, "window": 60, "concurrency": 1},
+    "delegate_to_agents": {"calls": 3, "window": 60, "concurrency": 2},
+}
+_RATE_LOCK = threading.RLock()
+_RATE_BUCKETS: dict[str, deque[float]] = {}
+_RATE_SEMAPHORES: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+
+
+class ToolRateLimitError(RuntimeError):
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after or 0))
+
+
+def load_rate_limits() -> dict[str, dict[str, int]]:
+    limits = {key: dict(value) for key, value in DEFAULT_RATE_LIMITS.items()}
+    if RATE_LIMIT_PATH.exists():
+        try:
+            value = json.loads(RATE_LIMIT_PATH.read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if isinstance(item, dict):
+                        limits[str(key)] = {
+                            "calls": max(1, int(item.get("calls", 120))),
+                            "window": max(1, int(item.get("window", 60))),
+                            "concurrency": max(1, int(item.get("concurrency", 8))),
+                        }
+        except (OSError, ValueError, TypeError):
+            pass
+    return limits
+
+
+def save_rate_limits(value: dict[str, Any]) -> dict[str, dict[str, int]]:
+    cleaned: dict[str, dict[str, int]] = {}
+    for key, item in (value or {}).items():
+        if not isinstance(item, dict):
+            continue
+        try:
+            cleaned[str(key)] = {
+                "calls": max(1, int(item.get("calls", 120))),
+                "window": max(1, int(item.get("window", 60))),
+                "concurrency": max(1, int(item.get("concurrency", 8))),
+            }
+        except (TypeError, ValueError):
+            continue
+    RATE_LIMIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RATE_LIMIT_PATH.write_text(
+        json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    with _RATE_LOCK:
+        for key in list(_RATE_SEMAPHORES):
+            if key[0] not in cleaned and key[0] != "*":
+                _RATE_SEMAPHORES.pop(key, None)
+    return cleaned
+
+
+def _tool_rate_limit(name: str) -> dict[str, int]:
+    limits = load_rate_limits()
+    return dict(limits.get(name) or limits.get("*") or DEFAULT_RATE_LIMITS["*"])
+
+
+def _acquire_rate_limit(name: str):
+    limit = _tool_rate_limit(name)
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE_BUCKETS.setdefault(name, deque())
+        window = float(limit["window"])
+        while bucket and now - bucket[0] >= window:
+            bucket.popleft()
+        if len(bucket) >= int(limit["calls"]):
+            retry_after = max(0.1, window - (now - bucket[0]))
+            raise ToolRateLimitError(
+                f"工具 {name} 调用过于频繁：{limit['calls']} 次 / {limit['window']} 秒，"
+                f"请在 {retry_after:.1f} 秒后重试。",
+                retry_after=retry_after,
+            )
+        bucket.append(now)
+        key = (name, int(limit["concurrency"]))
+        semaphore = _RATE_SEMAPHORES.setdefault(key, threading.BoundedSemaphore(key[1]))
+    acquired = semaphore.acquire(timeout=float(limit["window"]))
+    if not acquired:
+        raise ToolRateLimitError(f"工具 {name} 并发调用已满，请稍后重试。", retry_after=1.0)
+
+    def release() -> None:
+        semaphore.release()
+
+    return release
+
+
+def rate_limit_status() -> list[dict[str, Any]]:
+    limits = load_rate_limits()
+    now = time.monotonic()
+    rows: list[dict[str, Any]] = []
+    with _RATE_LOCK:
+        for name, limit in sorted(limits.items()):
+            bucket = _RATE_BUCKETS.get(name, deque())
+            rows.append({
+                "tool": name,
+                "calls": int(limit.get("calls", 0)),
+                "window": int(limit.get("window", 0)),
+                "concurrency": int(limit.get("concurrency", 0)),
+                "recent": sum(1 for stamp in bucket if now - stamp < float(limit.get("window", 60))),
+            })
+    return rows
 
 
 class ToolValidationError(ValueError):
@@ -84,19 +206,23 @@ class ToolRegistry:
 
     def execute(self, name: str, arguments: dict[str, Any], agent_run_id: str = "") -> dict[str, Any]:
         spec = self.get(name)
-        validate_json(arguments, spec.parameters, f"{name}.arguments")
-        if spec.handler is None:
-            raise ToolValidationError(f"Tool requires an Agent implementation: {name}")
-        result = spec.handler(arguments)
-        envelope = {
-            "tool": name,
-            "input": arguments,
-            "data": result,
-            "agent_run_id": agent_run_id,
-            "requires_review": spec.requires_review,
-        }
-        validate_json(envelope, TOOL_RESULT_SCHEMA, f"{name}.result")
-        return envelope
+        release = _acquire_rate_limit(name)
+        try:
+            validate_json(arguments, spec.parameters, f"{name}.arguments")
+            if spec.handler is None:
+                raise ToolValidationError(f"Tool requires an Agent implementation: {name}")
+            result = spec.handler(arguments)
+            envelope = {
+                "tool": name,
+                "input": arguments,
+                "data": result,
+                "agent_run_id": agent_run_id,
+                "requires_review": spec.requires_review,
+            }
+            validate_json(envelope, TOOL_RESULT_SCHEMA, f"{name}.result")
+            return envelope
+        finally:
+            release()
 
 
 TOOL_RESULT_SCHEMA = {
@@ -187,6 +313,390 @@ AGENT_OUTPUT_SCHEMA = {
         }},
     },
 }
+
+
+def register_general_agent_tools(registry: "ToolRegistry") -> None:
+    """Register general workspace, research, execution and domain tools."""
+    from general_agent import domain_tools, general_tools, workspace
+    from general_agent import memory as memory_store
+    from general_agent import multi_agent
+    from general_agent import skills as skill_store
+
+    registry.register(ToolSpec(
+        "load_skill",
+        "Load the full instructions of one bundled skill. Call this before starting a skill workflow.",
+        {"type": "object", "properties": {"skill_id": {"type": "string"}}, "required": ["skill_id"]},
+        lambda a: skill_store.get_skill(a["skill_id"]),
+    ))
+    registry.register(ToolSpec(
+        "recall_memory",
+        "Search session, project or user-preference memory for background context.",
+        {"type": "object", "properties": {
+            "query": {"type": "string"}, "scope": {"type": "string", "enum": ["session", "project", "user"]},
+            "limit": {"type": "integer"},
+        }, "required": ["query"]},
+        lambda a: {
+            "scope": str(a.get("scope") or "project"),
+            "items": memory_store.search_memory(
+                a["query"], scope=str(a.get("scope") or "project"), limit=int(a.get("limit", 20)),
+            ),
+        },
+    ))
+    registry.register(ToolSpec(
+        "list_memories", "List stored memories ordered by pin state and recency.",
+        {"type": "object", "properties": {
+            "scope": {"type": "string", "enum": ["session", "project", "user"]},
+            "limit": {"type": "integer"},
+        }},
+        lambda a: {
+            "scope": str(a.get("scope") or "project"),
+            "items": memory_store.list_memory(str(a.get("scope") or "project"), limit=int(a.get("limit", 50))),
+        },
+    ))
+    registry.register(ToolSpec(
+        "remember",
+        "Store a durable note, project fact or user preference for later turns.",
+        {"type": "object", "properties": {
+            "text": {"type": "string"},
+            "scope": {"type": "string", "enum": ["session", "project", "user"]},
+            "kind": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}},
+            "pinned": {"type": "boolean"},
+        }, "required": ["text"]},
+        lambda a: memory_store.append_memory(
+            a["text"], scope=str(a.get("scope") or "project"), kind=str(a.get("kind") or "note"),
+            tags=a.get("tags") or [], pinned=bool(a.get("pinned", False)),
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "forget_memory", "Remove one stored memory entry by ID.",
+        {"type": "object", "properties": {
+            "entry_id": {"type": "string"},
+            "scope": {"type": "string", "enum": ["session", "project", "user"]},
+        }, "required": ["entry_id"]},
+        lambda a: memory_store.forget_memory(a["entry_id"], scope=str(a.get("scope") or "project")),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "list_skill_versions", "List published versions and release history of one skill.",
+        {"type": "object", "properties": {"skill_id": {"type": "string"}}, "required": ["skill_id"]},
+        lambda a: {"skill_id": a["skill_id"], "versions": skill_store.list_skill_versions(a["skill_id"])},
+    ))
+    registry.register(ToolSpec(
+        "publish_skill", "Publish the current skill instructions as a versioned snapshot.",
+        {"type": "object", "properties": {
+            "skill_id": {"type": "string"}, "version": {"type": "string"}, "note": {"type": "string"},
+        }, "required": ["skill_id", "version"]},
+        lambda a: skill_store.publish_skill(
+            a["skill_id"], a["version"], note=str(a.get("note") or ""),
+            actor=str(a.get("actor") or "agent"),
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "activate_skill_version", "Activate a previously published skill version as the working instructions.",
+        {"type": "object", "properties": {
+            "skill_id": {"type": "string"}, "version": {"type": "string"},
+        }, "required": ["skill_id", "version"]},
+        lambda a: skill_store.activate_skill_version(a["skill_id"], a["version"]),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "delegate_to_agents",
+        "Run independent sub-tasks with sub-agents and aggregate their audited results.",
+        {"type": "object", "properties": {
+            "tasks": {"type": "array", "items": {"type": "object", "properties": {
+                "label": {"type": "string"}, "instruction": {"type": "string"},
+                "skill_id": {"type": "string"},
+            }, "required": ["instruction"]}},
+            "mode": {"type": "string", "enum": ["parallel", "sequential"]},
+            "_runtime_context": {"type": "object"},
+        }, "required": ["tasks"]},
+        lambda a: multi_agent.run_delegation(
+            a["tasks"], a.get("_runtime_context") or {},
+            mode=str(a.get("mode") or "parallel"),
+            provider_config=(a.get("_runtime_context") or {}).get("provider_config") or {},
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "list_delegations", "List recent audited multi-agent delegations.",
+        {"type": "object", "properties": {"limit": {"type": "integer"}}},
+        lambda a: {"items": multi_agent.list_delegations(int(a.get("limit", 50)))},
+    ))
+    registry.register(ToolSpec(
+        "list_directory", "List files and directories inside the safe workspace.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "recursive": {"type": "boolean"}, "limit": {"type": "integer"},
+        }},
+        lambda a: workspace.list_directory(a.get("path", ""), bool(a.get("recursive", False)), int(a.get("limit", 300))),
+    ))
+    registry.register(ToolSpec(
+        "read_file", "Read a UTF-8 text file from the safe workspace.",
+        {"type": "object", "properties": {"path": {"type": "string"}, "max_bytes": {"type": "integer"}}, "required": ["path"]},
+        lambda a: workspace.read_file(a["path"], int(a.get("max_bytes", 2097152))),
+    ))
+    registry.register(ToolSpec(
+        "write_file", "Create or overwrite a text file inside the safe workspace.",
+        {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+        lambda a: workspace.write_file(a["path"], a["content"]),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "apply_patch", "Replace one exact text occurrence in a workspace file.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "search": {"type": "string"},
+            "replace": {"type": "string"}, "occurrence": {"type": "integer"},
+        }, "required": ["path", "search", "replace"]},
+        lambda a: workspace.apply_patch(a["path"], a["search"], a["replace"], int(a.get("occurrence", 0))),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "search_files", "Search file names and text content inside the safe workspace.",
+        {"type": "object", "properties": {
+            "query": {"type": "string"}, "path": {"type": "string"}, "limit": {"type": "integer"},
+        }, "required": ["query"]},
+        lambda a: workspace.search_files(a["query"], a.get("path", ""), int(a.get("limit", 100))),
+    ))
+    registry.register(ToolSpec(
+        "move_file", "Move or rename a file inside the safe workspace.",
+        {"type": "object", "properties": {
+            "source": {"type": "string"}, "destination": {"type": "string"},
+        }, "required": ["source", "destination"]},
+        lambda a: workspace.move_file(a["source"], a["destination"]),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "delete_file", "Move a workspace file into the workspace trash.",
+        {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        lambda a: workspace.delete_file(a["path"]),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "list_snapshots", "List recent pre-change file snapshots and whether they were undone.",
+        {"type": "object", "properties": {"limit": {"type": "integer"}}},
+        lambda a: workspace.list_snapshots(int(a.get("limit", 50))),
+    ))
+    registry.register(ToolSpec(
+        "undo_last_change", "Restore the newest workspace snapshot for one file or for the last change.",
+        {"type": "object", "properties": {"path": {"type": "string"}}},
+        lambda a: workspace.undo_last_change(a.get("path", "")),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "web_search", "Search the public web and return compact source candidates.",
+        {"type": "object", "properties": {
+            "query": {"type": "string"}, "limit": {"type": "integer"},
+        }, "required": ["query"]},
+        lambda a: general_tools.web_search(a["query"], int(a.get("limit", 5))),
+    ))
+    registry.register(ToolSpec(
+        "web_fetch", "Fetch a public web page and extract readable text.",
+        {"type": "object", "properties": {
+            "url": {"type": "string"}, "max_chars": {"type": "integer"},
+        }, "required": ["url"]},
+        lambda a: general_tools.web_fetch(a["url"], int(a.get("max_chars", 20000))),
+    ))
+    registry.register(ToolSpec(
+        "read_spreadsheet", "Read rows from an XLSX workbook in the workspace.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "sheet": {"type": "string"},
+            "max_rows": {"type": "integer"}, "max_cols": {"type": "integer"},
+        }, "required": ["path"]},
+        lambda a: general_tools.read_spreadsheet(
+            a["path"], a.get("sheet", ""), int(a.get("max_rows", 200)), int(a.get("max_cols", 40))
+        ),
+    ))
+    registry.register(ToolSpec(
+        "read_docx", "Read paragraphs and tables from a Word document in the workspace.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "max_chars": {"type": "integer"},
+        }, "required": ["path"]},
+        lambda a: general_tools.read_docx(a["path"], int(a.get("max_chars", 20000))),
+    ))
+    registry.register(ToolSpec(
+        "generate_report", "Generate a Markdown or Word report in the workspace.",
+        {"type": "object", "properties": {
+            "title": {"type": "string"}, "sections": {"type": "array", "items": {"type": "object"}},
+            "path": {"type": "string"}, "format": {"type": "string", "enum": ["md", "docx"]},
+        }, "required": ["title", "sections"]},
+        lambda a: general_tools.generate_report(a["title"], a["sections"], a.get("path", ""), a.get("format", "md")),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "export_xlsx", "Write tabular results to an xlsx workbook in the workspace. Each sheet has name and rows.",
+        {"type": "object", "properties": {
+            "title": {"type": "string"}, "path": {"type": "string"},
+            "sheets": {"type": "array", "items": {"type": "object"}},
+        }, "required": ["sheets"]},
+        lambda a: general_tools.export_xlsx(a.get("path", ""), a["sheets"], a.get("title", "数据导出")),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "render_chart", "Render a bar, barh, line, area, scatter or pie chart to png/svg/pdf in the workspace.",
+        {"type": "object", "properties": {
+            "chart_type": {"type": "string", "enum": ["bar", "barh", "line", "area", "scatter", "pie"]},
+            "title": {"type": "string"}, "path": {"type": "string"},
+            "labels": {"type": "array", "items": {"type": "string"}},
+            "series": {"type": "array", "items": {"type": "object"}},
+            "x_label": {"type": "string"}, "y_label": {"type": "string"},
+            "format": {"type": "string", "enum": ["png", "svg", "pdf"]},
+            "width": {"type": "integer"}, "height": {"type": "integer"},
+        }, "required": ["labels", "series"]},
+        lambda a: general_tools.render_chart(
+            a.get("path", ""), a.get("chart_type", "bar"), a.get("title", ""),
+            a["labels"], a["series"], a.get("x_label", ""), a.get("y_label", ""),
+            a.get("format", "png"), int(a.get("width", 10)), int(a.get("height", 6)),
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "export_pdf", "Render a text report with headings and body lines to PDF in the workspace.",
+        {"type": "object", "properties": {
+            "title": {"type": "string"}, "subtitle": {"type": "string"}, "path": {"type": "string"},
+            "sections": {"type": "array", "items": {"type": "object"}},
+        }, "required": ["sections"]},
+        lambda a: general_tools.export_pdf(
+            a.get("path", ""), a.get("title", "分析报告"), a["sections"], a.get("subtitle", ""),
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "run_python_script", "Run a Python script from the workspace with a timeout.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}},
+            "timeout": {"type": "integer"},
+        }, "required": ["path"]},
+        lambda a: general_tools.run_python_script(a["path"], a.get("args", []), int(a.get("timeout", 120))),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "run_tests", "Run pytest against workspace tests with a timeout.",
+        {"type": "object", "properties": {
+            "path": {"type": "string"}, "timeout": {"type": "integer"},
+        }},
+        lambda a: general_tools.run_tests(a.get("path", ""), int(a.get("timeout", 180))),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "execute_command", "Run a shell-free allow-listed command inside the workspace.",
+        {"type": "object", "properties": {
+            "argv": {"type": "array", "items": {"type": "string"}}, "timeout": {"type": "integer"},
+        }, "required": ["argv"]},
+        lambda a: general_tools.execute_command(a["argv"], int(a.get("timeout", 120))),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "peptide_quick_search", "Search tumor-antigen peptide records across CSV and SQLite layers.",
+        {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Peptide sequence, CDR3, HLA allele or free-text term; substring match."},
+            "limit": {"type": "integer", "description": "Maximum records to return (1-500)."},
+            "antigen_class": {"type": "string", "description": "Optional antigen class; leave empty for all classes."},
+            "source": {"type": "string", "description": "Optional exact source database such as VDJdb or IEDB; leave empty for all sources."},
+        }, "required": ["query"]},
+        lambda a: domain_tools.peptide_quick_search(
+            a["query"], int(a.get("limit", 50)), a.get("antigen_class", ""), a.get("source", "")
+        ),
+    ))
+    registry.register(ToolSpec(
+        "search_peptides_fulltext", "Full-text search across all observation fields, study metadata and peptide sequences (FTS5).",
+        {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Free text, peptide sequence, HLA, gene or phrase."},
+            "limit": {"type": "integer"},
+            "mode": {"type": "string", "enum": ["phrase", "any", "all", "prefix"]},
+            "antigen_class": {"type": "string"},
+            "source": {"type": "string"},
+        }, "required": ["query"]},
+        lambda a: domain_tools.search_peptides_fulltext(
+            a["query"], int(a.get("limit", 50)), a.get("mode", "phrase"),
+            a.get("antigen_class", ""), a.get("source", ""),
+        ),
+    ))
+    registry.register(ToolSpec(
+        "verify_peptide_evidence", "Check whether evidence quotes anchor a peptide or only weakly relate to it.",
+        {"type": "object", "properties": {
+            "peptide": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "study_id": {"type": "string"}, "limit": {"type": "integer"},
+        }},
+        lambda a: domain_tools.verify_peptide_evidence(
+            a.get("peptide", ""), a.get("evidence_ids", []), a.get("study_id", ""), int(a.get("limit", 1000))
+        ),
+    ))
+    registry.register(ToolSpec(
+        "classifier_status_tool", "Inspect the peptide origin classifier artifact status.",
+        {"type": "object", "properties": {}},
+        lambda a: domain_tools.classifier_status_tool(),
+    ))
+    registry.register(ToolSpec(
+        "peptide_literature_pipeline", "Discover and prepare tumor-antigen peptide literature for extraction.",
+        {"type": "object", "properties": {
+            "query": {"type": "string"}, "sources": {"type": "array", "items": {"type": "string"}},
+            "max_records": {"type": "integer"}, "provider": {"type": "string"},
+            "model": {"type": "string"}, "base_url": {"type": "string"},
+            "protocol": {"type": "string"}, "create_extraction_task": {"type": "boolean"},
+        }, "required": ["query"]},
+        lambda a: domain_tools.peptide_literature_pipeline(
+            a["query"], a.get("sources"), int(a.get("max_records", 1000)),
+            a.get("provider", "openai"), a.get("model", ""), a.get("base_url", ""),
+            a.get("protocol", "auto"), bool(a.get("create_extraction_task", True)),
+        ),
+        requires_review=True,
+    ))
+    registry.register(ToolSpec(
+        "evaluate_domain_agent", "Evaluate retrieval, evidence and extraction metrics from a local case file.",
+        {"type": "object", "properties": {
+            "cases_path": {"type": "string"}, "k": {"type": "integer"},
+        }, "required": ["cases_path"]},
+        lambda a: domain_tools.evaluate_domain_agent(a["cases_path"], int(a.get("k", 5))),
+    ))
+    registry.register(ToolSpec(
+        "list_entity_observations",
+        "List every observation attached to one peptide entity across papers: study, journal, review status, class, MHC, assay and evidence IDs.",
+        {"type": "object", "properties": {
+            "peptide": {"type": "string", "description": "Peptide sequence; exact match first, then a sequence fragment."},
+            "entity_id": {"type": "string", "description": "Stable entity id such as peptide_d464aa4ee7f62813; takes precedence over peptide."},
+            "limit": {"type": "integer", "description": "Maximum observations to return (1-200, default 50)."},
+        }},
+        lambda a: domain_tools.list_entity_observations(
+            a.get("peptide", ""), a.get("entity_id", ""), int(a.get("limit", 50))
+        ),
+    ))
+    registry.register(ToolSpec(
+        "diff_entity_across_studies",
+        "Compare one peptide entity's fields across all papers and separate consistent values from conflicting ones.",
+        {"type": "object", "properties": {
+            "peptide": {"type": "string"},
+            "entity_id": {"type": "string"},
+            "fields": {"type": "array", "items": {"type": "string"},
+                       "description": "Optional subset such as [\"mhc_allele\",\"assay\",\"provisional_class\"]; default compares all tracked fields."},
+        }},
+        lambda a: domain_tools.diff_entity_across_studies(
+            a.get("peptide", ""), a.get("entity_id", ""), a.get("fields")
+        ),
+    ))
+
+
+def register_mcp_tools(registry: "ToolRegistry") -> None:
+    """Expose tools discovered from configured MCP servers."""
+    from general_agent import mcp
+    from general_agent import permissions
+
+    descriptors = mcp.tool_descriptors()
+    for item in descriptors:
+        name = str(item["name"])
+        server_id = str(item["server_id"])
+        remote_name = str(item["remote_name"])
+        requires_review = bool(item.get("requires_review", True))
+        registry.register(ToolSpec(
+            name,
+            str(item["description"]),
+            dict(item["parameters"]),
+            lambda a, _s=server_id, _t=remote_name: mcp.call_tool(_s, _t, a),
+            requires_review=requires_review,
+        ))
+        permissions.register_runtime_tools(
+            [name], auto_approve=not requires_review, level="L0" if not requires_review else "L2",
+        )
 
 
 def build_default_registry() -> ToolRegistry:
@@ -366,10 +876,14 @@ def build_default_registry() -> ToolRegistry:
             "data_profile": {"type": "string", "enum": ["peptide_observation", "tcr_pmhc", "evidence", "tumor_antigen"]},
             "processing_mode": {"type": "string", "enum": ["unprocessed", "retry", "all"]},
             "candidate_ids": {"type": "array", "items": {"type": "string"}},
+            "max_records": {"type": "integer", "description": "Maximum number of papers to harvest; use 1 for a single-paper request."},
+            "create_extraction_task": {"type": "boolean", "description": "Set false to only search/download without preparing an extraction task."},
         }, "required": ["query"]},
         lambda a: run_literature_pipeline(
             a["query"], sources=a.get("sources") or ["pubmed", "europepmc", "crossref", "openalex"],
-            data_profile=a.get("data_profile", "peptide_observation"), create_extraction_task=True,
+            data_profile=a.get("data_profile", "peptide_observation"),
+            create_extraction_task=bool(a.get("create_extraction_task", True)),
+            max_records=int(a.get("max_records", 1000)),
             processing_mode=a.get("processing_mode", "unprocessed"), candidate_ids=a.get("candidate_ids"),
         ),
         requires_review=True,
@@ -679,4 +1193,6 @@ def build_default_registry() -> ToolRegistry:
         lambda a: export_database_release(a["path"], a.get("version_label", "")),
         requires_review=True,
     ))
+    register_general_agent_tools(registry)
+    register_mcp_tools(registry)
     return registry

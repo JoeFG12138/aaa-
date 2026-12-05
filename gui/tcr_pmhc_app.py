@@ -51,6 +51,39 @@ DISPLAY_COLUMNS = [
 ]
 
 
+def _ensure_blank_inventory_files():
+    """Create empty inventory CSVs on first use of the blank share edition.
+
+    The shared build intentionally ships without the curated database. Without
+    these headers ``load_filtered`` / ``load_review_file`` raise FileNotFoundError
+    while rendering the browse tabs, which prevents the Agent console from being
+    usable. Producing header-only files keeps every tab renderable and lets the
+    user import their own data later; existing files are never overwritten.
+    """
+    import csv as _csv
+
+    INV.mkdir(parents=True, exist_ok=True)
+    record_columns = list(dict.fromkeys(
+        DISPLAY_COLUMNS + SCORE_FIELDS + ["raw_file", "dedup_pair_key", "dedup_group_id"]
+    ))
+    review_columns = [
+        "group_id", "pair_key", "record_count", "source_databases", "source_views",
+        "outcomes", "source_references", "source_rows", "record_ids", "handling",
+        "conflict_classification", "review_status",
+    ]
+    for path, columns in (
+        (DATA, record_columns),
+        (CONFLICTS, review_columns),
+        (OVERLAPS, review_columns),
+    ):
+        if not path.exists():
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                _csv.writer(handle).writerow(columns)
+
+
+_ensure_blank_inventory_files()
+
+
 def db_conn():
     conn = sqlite3.connect(DB)
     conn.execute(

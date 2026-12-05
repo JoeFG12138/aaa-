@@ -8,6 +8,28 @@
 __pycache__/
 /.codex-finalizer/
 
+# ===== 工具缓存 / 运行时数据（非源码）=====
+/.cache/
+/.slidep/
+/.superpowers/
+/.agent_memory/
+/workspace/
+/sessions/
+/.artifacts/
+
+# ===== PPT / 图 / 第三方参考（非 agent 程序，不入库）=====
+/ppt_assets/
+/ppt_preview/
+/ppt_methodology_build/
+/ppt_methodology_output/
+/开题_按刘旭阳格式/
+/信息收集分类树/
+/Agent便利功能/
+/algorithm_reference/
+/NeoVaxGraph-main/
+/NeoVaxGraph-main.zip
+*.mmd
+
 # ===== 临时目录、Agent 审计缓存、运行日志 =====
 /temp/
 /temp_*/

@@ -1,0 +1,20 @@
+{"id": "route-01", "kind": "skill_routing", "input": "在工作区写一个 Python 脚本并运行 pytest", "expected": "coding_task"}
+{"id": "route-02", "kind": "skill_routing", "input": "把这份 CSV 做统计分析并画图", "expected": "data_analysis"}
+{"id": "route-03", "kind": "skill_routing", "input": "根据资料生成一份 Word 报告", "expected": "document_report"}
+{"id": "route-04", "kind": "skill_routing", "input": "搜索网页并核对来源", "expected": "general_research"}
+{"id": "route-05", "kind": "skill_routing", "input": "核验这条证据是否错挂", "expected": "evidence_audit"}
+{"id": "route-06", "kind": "skill_routing", "input": "从论文全文中抽取肽信息", "expected": "peptide_extraction"}
+{"id": "route-07", "kind": "skill_routing", "input": "检索肿瘤抗原肽相关记录", "expected": "peptide_retrieval"}
+{"id": "route-08", "kind": "skill_routing", "input": "帮我梳理这个研究项目的下一步", "expected": "tcr-pmhc-workflow"}
+{"id": "anchor-01", "kind": "evidence_anchor", "peptide": "SIINFEKL", "quote": "The SIINFEKL peptide was presented by H-2Kb.", "locator": "Results", "expected": "anchored"}
+{"id": "anchor-02", "kind": "evidence_anchor", "peptide": "siinfekl", "quote": "SIINFEKL-specific T cells expanded.", "locator": "Figure 2", "expected": "anchored"}
+{"id": "anchor-03", "kind": "evidence_anchor", "peptide": "KVPRNQDWL", "quote": "Compound 12 showed strong binding.", "locator": "Table 1", "expected": "row_id_only"}
+{"id": "anchor-04", "kind": "evidence_anchor", "peptide": "KVPRNQDWL", "quote": "No sequence was reported in this section.", "locator": "Supplementary Table 3, row 7", "expected": "row_id_only"}
+{"id": "anchor-05", "kind": "evidence_anchor", "peptide": "KVPRNQDWL", "quote": "The peptide vaccine was well tolerated.", "locator": "Results", "expected": "not_matched"}
+{"id": "anchor-06", "kind": "evidence_anchor", "peptide": "", "quote": "A peptide was detected in the sample.", "locator": "Methods", "expected": "weak"}
+{"id": "policy-01", "kind": "tool_policy", "tool": "write_file", "expected_level": "L1", "expected_approval": true}
+{"id": "policy-02", "kind": "tool_policy", "tool": "read_file", "expected_level": "L0", "expected_approval": false}
+{"id": "policy-03", "kind": "tool_policy", "tool": "run_python_script", "expected_level": "L2", "expected_approval": true}
+{"id": "policy-04", "kind": "tool_policy", "skill": "coding_task", "must_include": ["run_python_script", "write_file", "load_skill"], "must_exclude": ["web_fetch", "publish_change"]}
+{"id": "contract-01", "kind": "contract", "check": "load_skill", "skill": "coding_task", "must_contain": "工作区脚本任务"}
+{"id": "contract-02", "kind": "contract", "check": "signature_scope", "tool": "delete_file", "arguments": {"path": "smoke/a.py"}}

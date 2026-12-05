@@ -130,6 +130,30 @@ TABLE_FIGURE_PATTERN = re.compile(
 # such as "LL" does not anchor on the "ll" inside "well".
 WHOLE_TOKEN_MAX_LENGTH = 4
 
+# A compact amino-acid run that, in a table row, is likely a peptide sequence.
+# Used only to detect the "wrong row" case in classify_anchor, never to assert
+# that a token is a real peptide.
+_ROW_PEPTIDE_TOKEN = re.compile(r"\b[ACDEFGHIKLMNPQRSTVWY]{8,15}\b")
+_ROW_TOKEN_STOPWORDS = {
+    "PEPTIDE", "PEPTIDES", "ANTIGEN", "ANTIGENS", "SEQUENCE", "SEQUENCES",
+    "PROTEIN", "TABLE", "FIGURE", "SUPPLEMENT", "METHODS", "RESULTS",
+    "ANALYSIS", "EXPRESSION", "FRAGMENT", "TRANSCRIPT", "CONSTRUCT",
+}
+
+
+def _row_peptide_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _ROW_PEPTIDE_TOKEN.finditer(str(text or "").upper()):
+        token = match.group(0)
+        if token in _ROW_TOKEN_STOPWORDS:
+            continue
+        # Reject ordinary all-amino-acid English words and long non-peptide
+        # runs; keep short 8-15mer runs typical of peptide tables.
+        if sum(token.count(vowel) for vowel in "AEIOU") > 4:
+            continue
+        tokens.add(token)
+    return tokens
+
 
 def _peptide_in_text(peptide: str, text: str) -> bool:
     pep = str(peptide or "").strip()
@@ -171,7 +195,15 @@ def classify_anchor(peptide: str, quote: str, locator: str = "") -> str:
     if _peptide_in_text(pep, text):
         return "anchored"
     haystack = f"{text}\n{locator_text}"
-    if ROW_ID_PATTERN.search(haystack):
+    # A cited table row that actually lists a *different* peptide sequence is
+    # a mis-attribution: the model attached this peptide to another row.  A
+    # bare row number must not auto-pass such evidence, otherwise a wrong
+    # peptide-HLA binding silently enters the dataset with no signal.  Route it
+    # to review instead.
+    if pep and ROW_ID_PATTERN.search(haystack):
+        other_peptides = _row_peptide_tokens(text) - {pep.upper()}
+        if other_peptides:
+            return "not_matched"
         return "row_id_only"
     if TABLE_FIGURE_PATTERN.search(haystack):
         return "weak"

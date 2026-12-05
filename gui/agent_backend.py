@@ -12623,6 +12623,197 @@ def fetch_article_fulltext(path_or_url: str, max_chars: int | None = 120000,
             "content_type": content_type, "pages": [{"locator": "document", "text": text}]}
 
 
+# ---------------------------------------------------------------------------
+# Structure-preserving evidence units.
+#
+# The legacy evidence builder slices every page into fixed 8000-character
+# blocks.  That destroys table row/column structure, so a peptide sequence and
+# the HLA allele / source gene / assay result on the same source row end up in
+# different blocks.  The model is then asked to judge peptide relationships
+# from shredded text.  These helpers re-extract the *original* document into
+# structure-preserving units (a whole table row with column markers, a
+# table-level relational unit that keeps all peptide rows together, and
+# section paragraphs).  Each unit is stored as its own evidence row with an
+# ``evidence_type`` that the compactor recognises and never truncates.
+#
+# This is deliberately additive: page blocks and sequence-recovery evidence
+# remain untouched, so offline review and resume stay backward compatible.
+# ---------------------------------------------------------------------------
+
+def _iter_xml_elements(root: Any, local_name: str) -> list[Any]:
+    return [element for element in root.iter() if _xml_local_name(element.tag) == local_name]
+
+
+def _xml_child_text(element: Any, name: str) -> str:
+    for child in element:
+        if _xml_local_name(child.tag) == name:
+            return " ".join("".join(child.itertext()).split()).strip()
+    return ""
+
+
+def _jats_structural_units(content: bytes) -> list[dict[str, Any]]:
+    """Extract table rows, table-level relational units, and section paragraphs.
+
+    Keeps column markers (``C1:``/``C2:``) so the model can see which value sits
+    in which column, and a row number in the locator so ``classify_anchor`` can
+    auto-verify an attributed row as ``row_id_only``.
+    """
+    try:
+        root = ET.fromstring(content)
+    except (ET.ParseError, ValueError):
+        return []
+
+    units: list[dict[str, Any]] = []
+    hla_marker = re.compile(r"HLA-[ABC][∗*]\d{2}:\d{2}", re.IGNORECASE)
+    aa_run = re.compile(r"\b[ACDEFGHIKLMNPQRSTVWY]{8,15}\b")
+    for table_index, table in enumerate(_iter_xml_elements(root, "table-wrap"), start=1):
+        label = _xml_child_text(table, "label")
+        caption = _xml_child_text(table, "caption")
+        table_label = f"Table {label}" if label else f"Table {table_index}"
+        base_locator = table_label + (f" ({caption[:60]})" if caption else "")
+        peptide_rows: list[str] = []
+        for row_index, row in enumerate(_iter_xml_elements(table, "tr"), start=1):
+            cells = [
+                " ".join("".join(cell.itertext()).split())
+                for cell in row
+                if _xml_local_name(cell.tag) in ("td", "th")
+            ]
+            if not any(cells):
+                continue
+            row_text = " | ".join(
+                f"C{column_index}: {cell}" for column_index, cell in enumerate(cells, start=1) if cell
+            )
+            # A peptide row must pair an 8-15mer amino-acid token with an
+            # explicit peptide/epitope/antigen/control marker or an HLA allele.
+            # Reagent rows such as ``anti-human CD8-PerCP`` or ``β-Actin``
+            # contain short氨基酸样 tokens but are not peptide entries; keeping
+            # them would balloon the table-level relational unit past the
+            # model budget and dilute the real peptides.
+            aa_tokens = [
+                token for token in aa_run.findall(row_text.upper())
+                if token not in {"PEPTIDE", "ANTIGEN", "SEQUENCE", "TABLE"}
+                and sum(token.count(vowel) for vowel in "AEIOU") <= 4
+            ]
+            has_peptide = bool(aa_tokens) and bool(
+                hla_marker.search(row_text)
+                or re.search(r"\b(?:peptide|epitope|antigen|ligand|neoantigen|control)\b", row_text, re.IGNORECASE)
+            )
+            units.append({
+                "locator": f"{base_locator} row {row_index}",
+                "quote": row_text,
+                "unit_kind": "table_row",
+                "has_peptide": has_peptide,
+            })
+            if has_peptide:
+                peptide_rows.append(f"row {row_index}: {row_text}")
+        # A table-level unit keeps every peptide row of the same table in one
+        # context, so the model can judge experiment-vs-control relationships
+        # (for example the ``irrelevant control`` marker on a shared table).
+        if peptide_rows:
+            units.append({
+                "locator": f"{base_locator} peptide rows (relational unit)",
+                "quote": "\n".join(peptide_rows),
+                "unit_kind": "table_relation",
+                "has_peptide": True,
+            })
+    for section_index, section in enumerate(_iter_xml_elements(root, "sec"), start=1):
+        title = _xml_child_text(section, "title")
+        for paragraph_index, paragraph in enumerate(
+            [_xml_child_text(p, "") or " ".join("".join(p.itertext()).split()).strip()
+             for p in _iter_xml_elements(section, "p")],
+            start=1,
+        ):
+            if len(paragraph) < 40:
+                continue
+            locator_base = f"Section {title[:50]}" if title else f"Section {section_index}"
+            units.append({
+                "locator": f"{locator_base} para {paragraph_index}",
+                "quote": paragraph,
+                "unit_kind": "section_para",
+                "has_peptide": False,
+            })
+    return units
+
+
+def _pdf_structural_units(path: Path) -> list[dict[str, Any]]:
+    """Extract table rows from a PDF via PyMuPDF ``find_tables``.
+
+    Falls back to an empty list on any parser limitation; page-block evidence
+    and sequence recovery remain the safety net for PDFs without tables.
+    """
+    try:
+        import fitz  # type: ignore
+        document = fitz.open(str(path))
+    except (ImportError, RuntimeError, ValueError, OSError):
+        return []
+    units: list[dict[str, Any]] = []
+    try:
+        for page_number, page in enumerate(document, start=1):
+            try:
+                found = page.find_tables()
+            except (AttributeError, RuntimeError, ValueError):
+                continue
+            for table_index, table in enumerate(getattr(found, "tables", []) or [], start=1):
+                try:
+                    rows = table.extract()
+                except (RuntimeError, ValueError):
+                    continue
+                base_locator = f"page {page_number} table {table_index}"
+                peptide_rows: list[str] = []
+                for row_index, cells in enumerate(rows or [], start=1):
+                    values = [str(cell or "").replace("\n", " ").strip() for cell in cells]
+                    if not any(values):
+                        continue
+                    row_text = " | ".join(
+                        f"C{index}: {value}" for index, value in enumerate(values, start=1) if value
+                    )
+                    aa_tokens = [
+                        token for token in re.findall(r"\b[ACDEFGHIKLMNPQRSTVWY]{8,15}\b", row_text.upper())
+                        if sum(token.count(vowel) for vowel in "AEIOU") <= 4
+                    ]
+                    has_peptide = bool(aa_tokens) and bool(
+                        re.search(r"HLA-[ABC][∗*]\d{2}:\d{2}", row_text, re.IGNORECASE)
+                        or re.search(r"\b(?:peptide|epitope|antigen|ligand|neoantigen|control)\b", row_text, re.IGNORECASE)
+                    )
+                    units.append({
+                        "locator": f"{base_locator} row {row_index}",
+                        "quote": row_text,
+                        "unit_kind": "table_row",
+                        "has_peptide": has_peptide,
+                    })
+                    if has_peptide:
+                        peptide_rows.append(f"row {row_index}: {row_text}")
+                if peptide_rows:
+                    units.append({
+                        "locator": f"{base_locator} peptide rows (relational unit)",
+                        "quote": "\n".join(peptide_rows),
+                        "unit_kind": "table_relation",
+                        "has_peptide": True,
+                    })
+    finally:
+        try:
+            document.close()
+        except RuntimeError:
+            pass
+    return units
+
+
+def _document_structural_units(source_reference: str, original_reference: str = "") -> list[dict[str, Any]]:
+    """Return structure-preserving units for a local document, if available."""
+    candidate = Path(str(original_reference or source_reference))
+    if not candidate.exists() or not candidate.is_file():
+        return []
+    suffix = candidate.suffix.lower()
+    try:
+        if suffix in (".xml", ".nxml", ".jats"):
+            return _jats_structural_units(candidate.read_bytes())
+        if suffix == ".pdf":
+            return _pdf_structural_units(candidate)
+    except (OSError, ValueError):
+        return []
+    return []
+
+
 class Provider:
     name = "provider"
 
@@ -17297,8 +17488,50 @@ def _compact_document_evidence(evidence: list[dict[str, Any]], max_chars: int) -
     )
     origin_recovery_ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
     recovery_ranked = origin_recovery_ranked[:1] + sequence_recovery_ranked
+
+    # Structure-preserving units are the highest-value context for peptide
+    # relationship judgement.  A table-level relational unit keeps every
+    # peptide row of one table (including experiment-vs-control markers) in a
+    # single block; slicing it would recreate the shredded-row problem.  Seed
+    # the compact context with the relational units first, before the budget is
+    # consumed by page blocks, and mark their IDs so the main loop never
+    # truncates them.
+    structural_ids: set[str] = set()
+    structural_rows = [
+        row for row in ranked
+        if str(row[2].get("evidence_type") or "").strip().lower().startswith("structural_unit")
+    ]
+    # Seed only the table-level relational units.  They already embed every
+    # peptide row of the table (with column markers), so seeding individual
+    # table rows as well would duplicate the text and consume the whole budget.
+    # ``unit_kind`` is carried inline on fresh runs and encoded as an
+    # evidence_type suffix (``structural_unit:table_relation``) on resume.
+    relational_rows = [
+        row for row in structural_rows
+        if str(row[2].get("unit_kind") or "").lower() == "table_relation"
+        or str(row[2].get("evidence_type") or "").strip().lower().endswith(":table_relation")
+    ]
+    seeded_ids: set[str] = set()
+    for row in relational_rows:
+        item = row[2]
+        quote = str(item.get("quote") or "")
+        evidence_id = str(item.get("evidence_id") or "")
+        if not quote or not evidence_id or evidence_id in seeded_ids:
+            continue
+        if used + len(quote) > limit:
+            continue
+        compact.append({
+            "evidence_id": evidence_id,
+            "locator": str(item.get("locator") or ""),
+            "quote": quote,
+        })
+        structural_ids.add(evidence_id)
+        seeded_ids.add(evidence_id)
+        used += len(quote)
+
     preferred: list[dict[str, Any]] = []
     for row in (
+        # Structure units already seeded above are skipped in the main loop.
         recovery_ranked[: max(1, min(12, budget_item_count))]
         # Modified peptide notation is a high-value exact identity signal;
         # retain it before long table blocks consume the character budget.
@@ -17319,6 +17552,10 @@ def _compact_document_evidence(evidence: list[dict[str, Any]], max_chars: int) -
     for item in ordered_items:
         if used >= limit:
             break
+        # Structure units were emitted verbatim above; never re-add or
+        # truncate them here.
+        if str(item.get("evidence_id") or "") in structural_ids:
+            continue
         quote = str(item.get("quote") or "")
         # Sequence-bearing evidence gets a larger local window so the model
         # receives the peptide token plus its table/assay wording.  The global
@@ -18220,10 +18457,24 @@ _PEPTIDE_ORIGIN_MARKERS = re.compile(
 
 
 def _peptide_evidence_excerpt(item: dict[str, Any], sequence: str, max_chars: int = 900) -> str:
-    """Return a compact excerpt around a sequence or an origin marker."""
+    """Return a compact excerpt around a sequence or an origin marker.
+
+    Table-level relational units are returned whole: they already hold only
+    the peptide rows of one table (with column markers), and slicing them at
+    ``max_chars`` would drop later rows — typically the control peptides — and
+    destroy the experiment-vs-control relationship the model must judge.
+    """
     quote = re.sub(r"\s+", " ", str(item.get("quote") or "")).strip()
     if not quote:
         return ""
+    evidence_type = str(item.get("evidence_type") or "").strip().lower()
+    locator = str(item.get("locator") or "").lower()
+    is_relational = (
+        evidence_type.endswith(":table_relation")
+        or "relational unit" in locator
+    )
+    if is_relational:
+        return quote
     upper_quote = quote.upper()
     upper_sequence = sequence.upper()
     positions = []
@@ -18335,6 +18586,12 @@ def _stage_entity_evidence(evidence: list[dict[str, Any]],
             if term in locator
         )
         score = direct_count * 100 + marker_count * 12 + section_score
+        # Structure-preserving relational units carry every peptide row of a
+        # table (including experiment-vs-control markers).  Rank them above
+        # page fragments so later stages can still judge row-level binding.
+        evidence_type = str(item.get("evidence_type") or "").strip().lower()
+        if evidence_type.endswith(":table_relation") or "relational unit" in locator:
+            score += 10000
         if score <= 0:
             continue
         excerpt_sequence = next(
@@ -18359,6 +18616,18 @@ def _stage_entity_evidence(evidence: list[dict[str, Any]],
             "quote": excerpt,
         }
         line_chars = len(json.dumps(line, ensure_ascii=False, default=str))
+        evidence_type = str(item.get("evidence_type") or "").strip().lower()
+        is_relational = (
+            evidence_type.endswith(":table_relation")
+            or "relational unit" in str(item.get("locator") or "").lower()
+        )
+        if is_relational:
+            # Relational units are seeded first and exempt from the budget:
+            # they are already compact and are the key to correct attribution.
+            selected.insert(0, line)
+            seen_ids.add(evidence_id)
+            used += line_chars
+            continue
         if selected and used + line_chars > max_chars:
             continue
         selected.append(line)
@@ -18965,6 +19234,41 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                     })
                 if remaining is not None:
                     remaining -= len(quote)
+        # Structure-preserving units replace the shredded page blocks as the
+        # primary evidence for peptide relationship judgement.  Extract them
+        # from the original document and persist as their own evidence rows.
+        # They are loaded back through the same DB query below on both fresh
+        # and resumed runs, so behaviour is identical in both cases.
+        structural_count = 0
+        if profile_key == "peptide_observation" and not resumed_from_evidence:
+            try:
+                structural_units = _document_structural_units(
+                    resolved_reference, original_reference if is_local else "",
+                )
+            except Exception:
+                structural_units = []
+            for unit in structural_units:
+                unit_kind = str(unit.get("unit_kind") or "section_para")
+                quote = str(unit.get("quote") or "").strip()
+                if not quote:
+                    continue
+                save_evidence(
+                    study_id,
+                    f"structural_unit:{unit_kind}",
+                    original_reference if is_local else "",
+                    resolved_reference if not is_local else "",
+                    str(unit.get("locator") or ""),
+                    quote,
+                    run_id,
+                    ["paper_table_or_supplement"] if unit_kind != "section_para" else None,
+                )
+                structural_count += 1
+            if structural_count:
+                _emit_agent_event(progress_callback, {
+                    "stage": "evidence", "title": "保留原文结构证据",
+                    "detail": f"已按表格行列与章节段落保留 {structural_count} 个结构单元，避免肽与 HLA/实验结果的同行关系被切断。",
+                    "status": "completed", "run_id": run_id,
+                })
         # Sequence recovery records are created from the same local source by
         # ``recover_sequence_evidence.py``.  They are deliberately separate
         # from page evidence so a long XML/PDF block cannot hide an exact
@@ -18999,6 +19303,38 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 _emit_agent_event(progress_callback, {
                     "stage": "evidence", "title": "补充序列定位证据",
                     "detail": f"已载入 {len(recovery_rows)} 条肽序列/来源局部证据，供模型优先核对。",
+                    "status": "completed", "run_id": run_id,
+                })
+            # Load structure-preserving units (table rows, table-level
+            # relational units, section paragraphs).  Query by study + source
+            # rather than run_id so a resumed run sees the same units as a
+            # fresh one, and de-duplicate against evidence already in memory.
+            structure_conn = connect()
+            structure_rows = structure_conn.execute(
+                "SELECT evidence_id,evidence_type,locator,quote FROM evidence_items "
+                "WHERE study_id=? AND evidence_type LIKE 'structural_unit:%' "
+                "AND (source_path=? OR source_url=?) ORDER BY rowid",
+                (study_id,
+                 original_reference if is_local else "",
+                 resolved_reference if not is_local else ""),
+            ).fetchall()
+            structure_conn.close()
+            for row in structure_rows:
+                evidence_id = str(row["evidence_id"] or "")
+                quote = str(row["quote"] or "").strip()
+                if not evidence_id or not quote or evidence_id in existing_evidence_ids:
+                    continue
+                evidence.append({
+                    "evidence_id": evidence_id,
+                    "locator": str(row["locator"] or ""),
+                    "quote": quote,
+                    "evidence_type": str(row["evidence_type"] or "structural_unit"),
+                })
+                existing_evidence_ids.add(evidence_id)
+            if structure_rows:
+                _emit_agent_event(progress_callback, {
+                    "stage": "evidence", "title": "载入结构单元证据",
+                    "detail": f"已载入 {len(structure_rows)} 个表格行列/章节结构单元，供模型判断肽与属性的绑定关系。",
                     "status": "completed", "run_id": run_id,
                 })
         _emit_agent_event(progress_callback, {
@@ -19110,7 +19446,15 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 "use unclassified and state why. classification_parent is derived by the program from the "
                 "leaf class and must not be invented by the model. "
                  "Keep the JSON compact: return only evidence-backed fields present in this block, use short "
-                 "quotes and rationales, and do not repeat the same field value more than once."
+                 "quotes and rationales, and do not repeat the same field value more than once. "
+                 "Evidence with a locator containing 'row N' or 'relational unit' is a structure-preserving "
+                 "table unit: columns are marked C1/C2/... and multiple peptide rows share one block. Treat "
+                 "each row as one peptide record — bind a row's gene, HLA allele, assay and result to the "
+                 "peptide in THAT row, never to a peptide in another row. When a table mixes experiment and "
+                 "control peptides (for example an 'irrelevant control' marker), judge the relationship by "
+                 "the row's own wording. Cite the row-level locator (including the row number) for every "
+                 "field you attribute to a peptide. If a field cannot be tied to a specific row, omit it "
+                 "rather than attaching it to the wrong peptide."
             ),
         }
         if remaining is not None and remaining <= 0:
@@ -19291,7 +19635,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                     "key": "peptide_identity",
                     "label": "识别肽实体",
                     "fields": ["peptide", "peptide_sequence", "peptide_length", "peptide_type"],
-                    "instruction": "只识别论文明确报告的肽实体。为每个明确序列建立稳定 entity_id，记录肽序列、长度和肽类型；不要补充研究用途、实验结果或标签。",
+                    "instruction": "只识别论文明确报告的肽实体。为每个明确序列建立稳定 entity_id，记录肽序列、长度和肽类型；不要补充研究用途、实验结果或标签。结构单元证据(locator 含 'row N' 或 'relational unit')是一个表格的多行：每行是一条独立肽记录，列以 C1/C2 标记，实验肽与对照肽可能混在同一表。务必逐行识别，每行肽的 entity_id 独立，locator 写清行号；不要把不同行的肽合并，也不要把对照肽当成目标肽。",
                 },
                 {
                     "key": "peptide_context",
@@ -19314,7 +19658,7 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                         "binding_affinity", "immunogenicity_result", "functional_result",
                         "cytotoxicity_result", "evidence_tags",
                     ],
-                    "instruction": "只提取与已有肽实体直接关联的实验类型、检测方法和结果。必须复用前面阶段的 entity_id；保留论文原始结果表述，不推断未报告的数值。",
+                    "instruction": "只提取与已有肽实体直接关联的实验类型、检测方法和结果。必须复用前面阶段的 entity_id；保留论文原始结果表述，不推断未报告的数值。结构与归属要求：结构单元表格中同一行的基因、HLA、实验和结果属于该行的肽；多肽混杂时按每行文字逐行判断归属，不跨行串接。每个字段的 evidence_ids 与 locator 必须指向支持该归属的那一行(含行号)；无法绑定到具体行的字段宁可省略，也不要错配到别的肽。",
                 },
             )
             block_key = "|".join(chunk_ids)

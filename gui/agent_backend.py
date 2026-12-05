@@ -377,6 +377,8 @@ PUBLISHABLE_FIELDS = {
     "peptide_type", "reported_peptide_type", "research_use", "study_purpose", "information_confidence",
     "source_gene", "source_protein", "source_transcript", "genomic_origin",
     "mutation", "mutation_type", "noncoding_region", "post_translational_modification",
+    "mutation_evidence_scope", "mutation_evidence_ids", "mutation_locator", "mutation_quote",
+    "mutation_rationale",
     "mhc_class", "mhc_restriction_evidence", "presentation_evidence",
     "immunogenicity_result", "functional_result", "cytotoxicity_result",
     "binding_affinity", "binding_measurement", "tumor_type", "sample",
@@ -705,7 +707,9 @@ LITERATURE_DATA_PROFILES = {
             "peptide_type", "research_use", "study_purpose", "information_confidence",
             "wild_type_peptide", "source_gene", "source_protein", "source_transcript",
             "genomic_origin", "mutation", "mutation_type", "noncoding_region",
-            "post_translational_modification", "antigen_class", "antigen_description",
+            "post_translational_modification", "mutation_evidence_scope", "mutation_evidence_ids",
+            "mutation_locator", "mutation_quote", "mutation_rationale",
+            "antigen_class", "antigen_description",
             "antigen_origin", "antigen_evidence_tags", "tumor_type", "sample",
             "provisional_class", "confirmed_class", "classification_status",
             "classification_parent", "classification_basis", "classification_confidence",
@@ -737,6 +741,11 @@ LITERATURE_DATA_PROFILES = {
             "classification_confidence、classification_evidence_ids、classification_locator、classification_quote、"
             "classification_rationale、original_origin_text 和当前分类版本。"
             "每个肽只允许一个 provisional_class；冲突时使用 unclassified 并在 uncertainty 或 conflicts 中说明。"
+            "突变来源必须额外记录作用域：mutation_evidence_scope 取 per_peptide（原文把该突变逐条绑定到本肽）、"
+            "group_level（一段来源描述整组覆盖多个肽，没有逐条对应）或 unstated（有突变词但未说明对应关系）。"
+            "mutation_evidence_ids、mutation_locator、mutation_quote、mutation_rationale 是本条肽专属的突变证据，"
+            "不得直接复用 classification_* 字段充当突变对应关系证据。"
+            "group_level 或 unstated 时不得把组级突变拆成逐条对应；没有突变来源时这些字段留空。"
         ),
     },
     "tcr_pmhc": {
@@ -1688,6 +1697,8 @@ def _initialize_database_connection() -> sqlite3.Connection:
             classification_evidence_ids TEXT NOT NULL DEFAULT '[]', classification_locator TEXT,
             classification_quote TEXT, classification_rationale TEXT, original_origin_text TEXT,
             classification_version TEXT,
+            mutation_evidence_scope TEXT, mutation_evidence_ids TEXT NOT NULL DEFAULT '[]',
+            mutation_locator TEXT, mutation_quote TEXT, mutation_rationale TEXT,
             payload_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
             published_at TEXT NOT NULL
         );
@@ -1839,6 +1850,8 @@ def _initialize_database_connection() -> sqlite3.Connection:
             classification_evidence_ids TEXT NOT NULL DEFAULT '[]', classification_locator TEXT,
             classification_quote TEXT, classification_rationale TEXT, original_origin_text TEXT,
             classification_version TEXT NOT NULL DEFAULT 'v1',
+            mutation_evidence_scope TEXT, mutation_evidence_ids TEXT NOT NULL DEFAULT '[]',
+            mutation_locator TEXT, mutation_quote TEXT, mutation_rationale TEXT,
             payload_json TEXT NOT NULL, evidence_ids TEXT NOT NULL DEFAULT '[]',
             review_status TEXT NOT NULL DEFAULT 'pending', reviewer TEXT,
             review_notes TEXT, reviewed_at TEXT, created_at TEXT NOT NULL,
@@ -1923,6 +1936,11 @@ def _initialize_database_connection() -> sqlite3.Connection:
     _ensure_column(conn, "observations", "classification_rationale", "TEXT")
     _ensure_column(conn, "observations", "original_origin_text", "TEXT")
     _ensure_column(conn, "observations", "classification_version", "TEXT")
+    _ensure_column(conn, "observations", "mutation_evidence_scope", "TEXT")
+    _ensure_column(conn, "observations", "mutation_evidence_ids", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "observations", "mutation_locator", "TEXT")
+    _ensure_column(conn, "observations", "mutation_quote", "TEXT")
+    _ensure_column(conn, "observations", "mutation_rationale", "TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_observations_source_file ON observations(source_file_id)")
     _ensure_column(conn, "score_components", "evidence_ids", "TEXT NOT NULL DEFAULT '[]'")
     _ensure_column(conn, "score_components", "subject_type", "TEXT NOT NULL DEFAULT 'observation'")
@@ -1967,6 +1985,11 @@ def _initialize_database_connection() -> sqlite3.Connection:
     _ensure_column(conn, "candidate_observations", "classification_rationale", "TEXT")
     _ensure_column(conn, "candidate_observations", "original_origin_text", "TEXT")
     _ensure_column(conn, "candidate_observations", "classification_version", "TEXT NOT NULL DEFAULT 'v1'")
+    _ensure_column(conn, "candidate_observations", "mutation_evidence_scope", "TEXT")
+    _ensure_column(conn, "candidate_observations", "mutation_evidence_ids", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "candidate_observations", "mutation_locator", "TEXT")
+    _ensure_column(conn, "candidate_observations", "mutation_quote", "TEXT")
+    _ensure_column(conn, "candidate_observations", "mutation_rationale", "TEXT")
     conn.execute(
         "UPDATE candidate_observations SET extraction_status=CASE "
         "WHEN COALESCE(json_extract(payload_json,'$.peptide_sequence'),json_extract(payload_json,'$.peptide'),'')='' "
@@ -2661,6 +2684,62 @@ def _classification_fields(payload: dict[str, Any]) -> dict[str, Any]:
         # Never trust a model-supplied parent. It is derived from the leaf so
         # old records and manually confirmed records stay structurally valid.
         "classification_parent": PEPTIDE_CLASSIFICATION_PARENTS.get(effective_class, "unclassified"),
+    }
+
+
+MUTATION_EVIDENCE_SCOPES = {"per_peptide", "group_level", "unstated"}
+
+# Only a per-peptide scope with its own evidence triad supports a
+# "this peptide <- this mutation" claim.  A group_level or unstated origin
+# description must never be counted as a per-peptide mapping, and records
+# extracted before the scope field existed are treated as unscoped.
+MUTATION_MAPPING_ALLOWED_SCOPES = frozenset({"per_peptide"})
+MUTATION_MAPPING_TRIAD_FIELDS = (
+    "mutation_evidence_ids", "mutation_locator", "mutation_quote",
+)
+MUTATION_MAPPING_SQL_WHERE = (
+    "COALESCE(mutation_evidence_scope,'')='per_peptide' "
+    "AND COALESCE(mutation_evidence_ids,'') NOT IN ('','[]') "
+    "AND TRIM(COALESCE(mutation_locator,''))<>'' "
+    "AND TRIM(COALESCE(mutation_quote,''))<>''"
+)
+MUTATION_MAPPING_EXCLUSIONS = {
+    "scope_missing": "未采集作用域（作用域字段引入前抽取）",
+    "scope_group_level": "组级来源描述，未逐条对应",
+    "scope_unstated": "原文未说明对应关系",
+    "scope_invalid": "作用域取值非法",
+    "triad_missing": "缺少逐条突变证据三要件",
+    "eligible": "可进入逐条突变→肽分析",
+}
+
+
+def _mutation_evidence_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalise mutation->peptide evidence without inventing a mapping.
+
+    ``group_level`` means one origin description covers a set of peptides;
+    ``per_peptide`` requires an explicit mutation statement plus its own
+    evidence triad.  A bare scope with no triad is downgraded to
+    ``unstated`` so a group-level claim can never be promoted silently.
+    """
+    raw_scope = str(payload.get("mutation_evidence_scope") or "").strip().lower()
+    scope = raw_scope if raw_scope in MUTATION_EVIDENCE_SCOPES else ""
+    evidence_ids = payload.get("mutation_evidence_ids")
+    if not isinstance(evidence_ids, list):
+        evidence_ids = payload.get("evidence_ids") if isinstance(payload.get("evidence_ids"), list) else []
+    evidence_ids = list(dict.fromkeys(str(item).strip() for item in evidence_ids if str(item).strip()))
+    locator = str(payload.get("mutation_locator") or "").strip()
+    quote = str(payload.get("mutation_quote") or "").strip()
+    rationale = str(payload.get("mutation_rationale") or "").strip()
+    if scope == "per_peptide" and (not evidence_ids or not locator or not quote):
+        scope = "unstated"
+        if not rationale:
+            rationale = "原文未提供逐条突变到肽的独立证据，已降级为未说明对应关系"
+    return {
+        "mutation_evidence_scope": scope,
+        "mutation_evidence_ids": evidence_ids,
+        "mutation_locator": locator,
+        "mutation_quote": quote,
+        "mutation_rationale": rationale,
     }
 
 
@@ -4862,6 +4941,16 @@ _CANDIDATE_FIELD_ALIASES = {
     "genomic_source": "genomic_origin",
     "mutation": "mutation",
     "mutation_type": "mutation_type",
+    "mutationevidencescope": "mutation_evidence_scope",
+    "mutation_evidence_scope": "mutation_evidence_scope",
+    "mutation_scope": "mutation_evidence_scope",
+    "mutationevidenceids": "mutation_evidence_ids",
+    "mutation_evidence_ids": "mutation_evidence_ids",
+    "mutation_locator": "mutation_locator",
+    "mutationevidence_locator": "mutation_locator",
+    "mutation_quote": "mutation_quote",
+    "mutationevidence_quote": "mutation_quote",
+    "mutation_rationale": "mutation_rationale",
     "noncoding_region": "noncoding_region",
     "noncoding_origin": "noncoding_region",
     "post_translational_modification": "post_translational_modification",
@@ -6042,6 +6131,20 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
                     if item.get("quote"):
                         payload["classification_quote"] = str(item.get("quote"))
                     payload["classification_evidence_ids"] = list(item.get("evidence_ids") or [])
+            if field in {"mutation_evidence_scope", "mutation_evidence_ids", "mutation_locator",
+                         "mutation_quote", "mutation_rationale"}:
+                # Mirror the mutation-specific triad onto the observation
+                # payload so group-level origin text cannot masquerade as a
+                # per-peptide mutation->peptide relation downstream.
+                payload["mutation_locator"] = str(item.get("locator") or payload.get("mutation_locator") or "")
+                payload["mutation_quote"] = str(item.get("quote") or payload.get("mutation_quote") or "")
+                payload["mutation_evidence_ids"] = list(item.get("evidence_ids") or payload.get("mutation_evidence_ids") or [])
+                # Three-stage extraction returns a flat proposals array where
+                # the scope decision lives in the proposal's rationale rather
+                # than in a separate mutation_rationale field.  Mirror it so
+                # the reasoning is not lost in the staged observation.
+                if not str(payload.get("mutation_rationale") or "").strip():
+                    payload["mutation_rationale"] = str(item.get("rationale") or "").strip()
             for evidence_id in item.get("evidence_ids", []) or []:
                 if str(evidence_id) and str(evidence_id) not in evidence_ids:
                     evidence_ids.append(str(evidence_id))
@@ -6102,6 +6205,8 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
             )
         classification = _classification_fields(payload)
         payload.update(classification)
+        mutation_evidence = _mutation_evidence_fields(payload)
+        payload.update(mutation_evidence)
         # Keep the legacy field populated for older browser filters, while
         # making the v1 taxonomy authoritative for new literature records.
         payload["antigen_class"] = _normalise_antigen_class(
@@ -6125,15 +6230,18 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
             (candidate_id,run_id,study_id,data_profile,extraction_status,source_type,source_database,journal,source_reference,pair_key,
              provisional_class,confirmed_class,classification_status,classification_basis,classification_confidence,
              classification_evidence_ids,classification_locator,classification_quote,classification_rationale,
-             original_origin_text,classification_version,payload_json,evidence_ids,review_status,reviewer,review_notes,reviewed_at,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             original_origin_text,classification_version,mutation_evidence_scope,mutation_evidence_ids,mutation_locator,
+             mutation_quote,mutation_rationale,payload_json,evidence_ids,review_status,reviewer,review_notes,reviewed_at,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (candidate_id, run_id, study_id, profile_key, payload["extraction_status"], "literature", "literature", journal,
              source_reference, pair_key, classification_values["provisional_class"], classification_values["confirmed_class"],
              classification_values["classification_status"], classification_values["classification_basis"],
              classification_values["classification_confidence"], json.dumps(classification_values["classification_evidence_ids"], ensure_ascii=False),
              classification_values["classification_locator"], classification_values["classification_quote"],
              classification_values["classification_rationale"], classification_values["original_origin_text"],
-             classification_values["classification_version"], json.dumps(payload, ensure_ascii=False),
+             classification_values["classification_version"], payload["mutation_evidence_scope"],
+             json.dumps(payload["mutation_evidence_ids"], ensure_ascii=False), payload["mutation_locator"],
+             payload["mutation_quote"], payload["mutation_rationale"], json.dumps(payload, ensure_ascii=False),
              json.dumps(evidence_ids, ensure_ascii=False), "pending", "", "", None, utc_now()),
         )
         _register_peptide_observation_entity(conn, payload, candidate_id, run_id)
@@ -6207,6 +6315,142 @@ def list_candidate_observations(review_status: str = "", study_id: str = "", lim
             item["evidence_ids"] = []
         result.append(item)
     return result
+
+
+def _mutation_mapping_scope_of(row: dict[str, Any]) -> str:
+    scope = str(row.get("mutation_evidence_scope") or "").strip().lower()
+    payload = row.get("payload")
+    if not scope and isinstance(payload, dict):
+        scope = str(payload.get("mutation_evidence_scope") or "").strip().lower()
+    return scope
+
+
+def _mutation_mapping_triad_of(row: dict[str, Any]) -> dict[str, Any]:
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+
+    def pick(name: str) -> Any:
+        value = row.get(name)
+        if value in (None, ""):
+            value = payload.get(name)
+        return value
+
+    ids = pick("mutation_evidence_ids")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            ids = []
+    if not isinstance(ids, list):
+        ids = []
+    ids = [str(item).strip() for item in ids if str(item).strip()]
+    locator = str(pick("mutation_locator") or "").strip()
+    quote = str(pick("mutation_quote") or "").strip()
+    return {
+        "mutation_evidence_ids": ids,
+        "mutation_locator": locator,
+        "mutation_quote": quote,
+        "complete": bool(ids and locator and quote),
+    }
+
+
+def mutation_mapping_exclusion(row: dict[str, Any]) -> str:
+    """Classify why a peptide observation may not enter the mapping cohort.
+
+    ``eligible`` is returned only for a per_peptide scope backed by its own
+    evidence triad.  group_level / unstated / unscoped / invalid scopes are
+    always excluded, even when a triad happens to be present, so a shared
+    origin sentence can never be counted as one mapping per peptide.
+    """
+    scope = _mutation_mapping_scope_of(row)
+    if not scope:
+        return "scope_missing"
+    if scope == "group_level":
+        return "scope_group_level"
+    if scope == "unstated":
+        return "scope_unstated"
+    if scope not in MUTATION_MAPPING_ALLOWED_SCOPES:
+        return "scope_invalid"
+    return "eligible" if _mutation_mapping_triad_of(row)["complete"] else "triad_missing"
+
+
+def list_mutation_mapping_observations(
+    source: str = "candidate", limit: int = 5000,
+) -> list[dict[str, Any]]:
+    """Return the per-peptide mutation->peptide mapping cohort only.
+
+    ``source="candidate"`` reads candidate_observations (the review queue),
+    ``source="formal"`` reads published observations.  Origin-composition
+    statistics should still use the full observation set; this function is
+    strictly for analyses that assert a per-peptide mutation correspondence.
+    """
+    table = "observations" if source == "formal" else "candidate_observations"
+    conn = connect()
+    rows = conn.execute(
+        f"SELECT * FROM {table} WHERE {MUTATION_MAPPING_SQL_WHERE} "
+        "ORDER BY rowid DESC LIMIT ?",
+        (max(1, limit),),
+    ).fetchall()
+    conn.close()
+    result: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        try:
+            row["payload"] = json.loads(row.pop("payload_json") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            row["payload"] = {}
+        if mutation_mapping_exclusion(row) != "eligible":
+            continue
+        triad = _mutation_mapping_triad_of(row)
+        result.append({
+            "source": source,
+            "observation_id": row.get("candidate_id") or row.get("observation_id") or "",
+            "study_id": row.get("study_id") or "",
+            "peptide": row["payload"].get("peptide_sequence") or row["payload"].get("peptide") or "",
+            "provisional_class": row.get("provisional_class") or row["payload"].get("provisional_class"),
+            "mutation": row["payload"].get("mutation") or "",
+            "mutation_evidence_scope": _mutation_mapping_scope_of(row),
+            "mutation_evidence_ids": triad["mutation_evidence_ids"],
+            "mutation_locator": triad["mutation_locator"],
+            "mutation_quote": triad["mutation_quote"],
+            "mutation_rationale": str(row.get("mutation_rationale") or row["payload"].get("mutation_rationale") or ""),
+        })
+    return result
+
+
+def mutation_mapping_funnel() -> dict[str, Any]:
+    """Evidence funnel for the per-peptide mutation->peptide cohort.
+
+    Reports, for each table, how many observations are excluded and why, so
+    ``group_level`` records can never silently inflate a mapping count.
+    """
+    conn = connect()
+    breakdown: dict[str, Any] = {}
+    for label, table in (("candidate_observations", "candidate_observations"),
+                         ("observations", "observations")):
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        counts = {key: 0 for key in MUTATION_MAPPING_EXCLUSIONS}
+        for raw in rows:
+            row = dict(raw)
+            try:
+                row["payload"] = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                row["payload"] = {}
+            counts[mutation_mapping_exclusion(row)] += 1
+        breakdown[label] = {
+            "total": len(rows),
+            "eligible": counts["eligible"],
+            "excluded": len(rows) - counts["eligible"],
+            "by_exclusion": counts,
+            "exclusion_labels": MUTATION_MAPPING_EXCLUSIONS,
+        }
+    conn.close()
+    return {
+        "allowed_scopes": sorted(MUTATION_MAPPING_ALLOWED_SCOPES),
+        "sql_where": MUTATION_MAPPING_SQL_WHERE,
+        "tables": breakdown,
+        "eligible_total": sum(item["eligible"] for item in breakdown.values()),
+        "excluded_total": sum(item["excluded"] for item in breakdown.values()),
+    }
 
 
 def list_candidate_field_proposals(candidate_id: str, limit: int = 500) -> list[dict[str, Any]]:
@@ -6780,13 +7024,17 @@ def publish_candidate_observation(candidate_id: str, actor: str = "gui_user", re
         "INSERT OR REPLACE INTO observations(observation_id,source_database,source_table_or_view,source_record_id,pair_key,"
         "provisional_class,confirmed_class,classification_status,classification_basis,classification_confidence,"
         "classification_evidence_ids,classification_locator,classification_quote,classification_rationale,original_origin_text,"
-        "classification_version,payload_json,version,published_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "classification_version,mutation_evidence_scope,mutation_evidence_ids,mutation_locator,mutation_quote,"
+        "mutation_rationale,payload_json,version,published_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (observation_id, payload["source_database"], "candidate_observations", candidate_id,
          row["pair_key"] or payload.get("pair_key", ""), payload.get("provisional_class"), payload.get("confirmed_class"),
          payload.get("classification_status"), payload.get("classification_basis"), payload.get("classification_confidence"),
          json.dumps(payload.get("classification_evidence_ids") or [], ensure_ascii=False), payload.get("classification_locator"),
          payload.get("classification_quote"), payload.get("classification_rationale"), payload.get("original_origin_text"),
-         payload.get("classification_version"), json.dumps(payload, ensure_ascii=False), version, utc_now()),
+         payload.get("classification_version"), payload.get("mutation_evidence_scope"),
+         json.dumps(payload.get("mutation_evidence_ids") or [], ensure_ascii=False),
+         payload.get("mutation_locator"), payload.get("mutation_quote"), payload.get("mutation_rationale"),
+         json.dumps(payload, ensure_ascii=False), version, utc_now()),
     )
     conn.execute(
         "UPDATE candidate_observations SET review_status='published',reviewed_at=? WHERE candidate_id=?",
@@ -12942,6 +13190,33 @@ def _normalise_agent_output(output: dict[str, Any]) -> dict[str, Any]:
                 "locator": locator, "quote": quote, "rationale": rationale,
                 "uncertainty": str(record.get("uncertainty") or ""),
             })
+        # Mutation-origin evidence is independent from origin-class evidence:
+        # a group-level frameshift statement may support the class of several
+        # peptides but must never be silently promoted to a per-peptide
+        # mutation->peptide mapping.  Keep its own provenance on proposals.
+        mutation_fields = (
+            "mutation_evidence_scope", "mutation_evidence_ids", "mutation_locator",
+            "mutation_quote", "mutation_rationale",
+        )
+        mutation_ids = (
+            record.get("mutation_evidence_ids")
+            if isinstance(record.get("mutation_evidence_ids"), list) else evidence_ids
+        )
+        mutation_locator = str(record.get("mutation_locator") or locator)
+        mutation_quote = str(record.get("mutation_quote") or quote)
+        for field_name in mutation_fields:
+            if field_name not in record or record.get(field_name) in (None, "", []):
+                continue
+            generated_proposals.append({
+                "entity_type": "peptide_observation", "entity_id": entity_id, "field_name": field_name,
+                "proposed_value": (
+                    mutation_ids if field_name == "mutation_evidence_ids" else record.get(field_name)
+                ),
+                "evidence_ids": mutation_ids,
+                "locator": mutation_locator, "quote": mutation_quote,
+                "rationale": str(record.get("mutation_rationale") or rationale),
+                "uncertainty": str(record.get("uncertainty") or ""),
+            })
         classification = record.get("classification") if isinstance(record.get("classification"), dict) else record
         if isinstance(classification, dict):
             for field_name in ("provisional_class", "classification_basis", "classification_confidence",
@@ -18873,7 +19148,12 @@ def _compact_ai_peptide_extraction(evidence: list[dict[str, Any]], study_id: str
                 "provisional_class、classification_basis、classification_confidence、"
                 "classification_quote、classification_locator、assay、assay_method、experiment、"
                 "binding_outcome_as_reported、immunogenicity_result、source_gene、source_protein、"
-                "mhc_allele、original_origin_text 等论文明确支持的字段。没有证据就省略。"
+                "mutation、mutation_type、mutation_evidence_scope、mutation_evidence_ids、mutation_locator、"
+                "mutation_quote、mutation_rationale、mhc_allele、original_origin_text 等论文明确支持的字段。"
+                "mutation_evidence_scope 只能是 per_peptide、group_level 或 unstated："
+                "只有原文把某个突变逐条绑定到本肽时用 per_peptide，并给出本肽专属的 mutation_evidence_ids/locator/quote；"
+                "若一段来源描述整组覆盖多个肽，用 group_level，绝不能拆成逐条对应；"
+                "有突变词但未说明对应关系用 unstated。缺少逐条证据时不得写 per_peptide。没有证据就省略。"
                 "来源分类只能是 point_mutation、frameshift_mutation、protein_specific_modification、"
                 "noncoding_region_encoded、canonical_protein_derived 或 unclassified；通用肿瘤抗原/新抗原名称不能分类。"
                 "每个字段都必须引用给定 evidence_id 和 locator。不要输出标签、评分、工具调用或全文总结。"
@@ -18899,11 +19179,19 @@ def _compact_ai_peptide_extraction(evidence: list[dict[str, Any]], study_id: str
                 "peptide_records. Keep every given entity_id and peptide_sequence. Add only fields "
                 "directly supported by the supplied evidence: peptide_type, research_use, "
                 "study_purpose, information_confidence, provisional_class, classification_basis, "
-                "source_gene, source_protein, mutation, mhc_allele, assay, experiment, "
+                "source_gene, source_protein, mutation, mutation_type, mhc_allele, assay, experiment, "
                 "binding_outcome_as_reported, immunogenicity_result, evidence_ids, locator, quote, "
                 "rationale. Omit unsupported fields. provisional_class must be one of "
                 "point_mutation, frameshift_mutation, protein_specific_modification, "
                 "noncoding_region_encoded, canonical_protein_derived, or unclassified. "
+                "For mutation origin also emit mutation_evidence_scope (per_peptide | group_level | "
+                "unstated) with its own mutation_evidence_ids, mutation_locator, mutation_quote and "
+                "mutation_rationale. Use per_peptide ONLY when the text explicitly binds a specific "
+                "mutation to THIS peptide and you can cite a row- or sentence-level locator; a shared "
+                "statement such as 'these five peptides derive from recurrent frameshift mutations' "
+                "is group_level and must NOT be split into per-peptide mappings. unstated means a "
+                "mutation word appears but no mapping is given. Never copy classification evidence "
+                "into the mutation triad to invent a mapping. "
                 "Use only supplied evidence IDs and locators; classification_quote must quote the "
                 "specific supplied passage that supports the class. If no supplied passage explicitly "
                 "distinguishes the origin, use unclassified rather than guessing. Do not call tools, add labels, "
@@ -19047,7 +19335,9 @@ def _run_document_agent_extraction(evidence: list[dict[str, Any]], study_id: str
         "peptide, peptide_sequence, peptide_length, peptide_type, research_use, study_purpose, "
         "information_confidence, peptide_variant, wild_type_peptide, source_gene, source_protein, "
         "source_transcript, mutation, mutation_type, noncoding_region, "
-        "post_translational_modification, provisional_class, classification_basis, "
+        "post_translational_modification, mutation_evidence_scope, mutation_evidence_ids, "
+        "mutation_locator, mutation_quote, mutation_rationale, "
+        "provisional_class, classification_basis, "
         "classification_confidence, classification_locator, classification_quote, "
         "classification_rationale, mhc_class, mhc_allele, assay, assay_method, experiment, "
         "binding_outcome_as_reported, binding_affinity, immunogenicity_result, functional_result, "
@@ -19065,6 +19355,10 @@ def _run_document_agent_extraction(evidence: list[dict[str, Any]], study_id: str
             f"最终只返回证据支持的肽及相关字段：{fields}。"
             "每条 proposal 必须包含 entity_id、field_name、proposed_value、evidence_ids、locator 和 rationale。"
             "每个字段都必须引用读取工具返回的 evidence_id 和精确 locator；没有证据就省略。"
+            "突变来源必须标明 mutation_evidence_scope：per_peptide（原文逐条把突变绑定到本肽）、"
+            "group_level（一段描述整组覆盖多个肽）、unstated（有突变词但未说明对应关系），"
+            "并给出本肽专属的 mutation_evidence_ids/locator/quote/rationale。"
+            "整组来源描述不得拆成逐条对应；缺少逐条证据时不得写 per_peptide。"
             "缺少 TCR 或 MHC 时仍保留肽观察。完成必要读取后再返回最终 JSON，不要输出工具调用之外的长篇总结。"
         ),
         "harness_state": {"phase": "document_reading", "completed_steps": 0, "total_steps": 0},
@@ -19416,7 +19710,9 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 f"只抽取当前类型字段：{', '.join((
                     'peptide', 'peptide_sequence', 'peptide_length', 'peptide_type',
                     'research_use', 'information_confidence', 'peptide_variant',
-                    'wild_type_peptide', 'source_gene', 'source_protein',
+                    'wild_type_peptide', 'source_gene', 'source_protein', 'source_transcript',
+                    'mutation', 'mutation_type', 'mutation_evidence_scope', 'mutation_evidence_ids',
+                    'mutation_locator', 'mutation_quote', 'mutation_rationale',
                     'antigen_class', 'antigen_description', 'mhc_class', 'mhc_allele',
                     'assay', 'assay_method', 'experiment', 'binding_outcome_as_reported',
                     'binding_affinity', 'immunogenicity_result', 'functional_result',
@@ -19443,7 +19739,15 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                 "canonical_protein_derived requires explicit canonical or wild-type protein coding-region "
                 "origin. A generic tumor antigen, cancer antigen, neoantigen, or peptide name is not enough "
                 "for any class. If the wording supports multiple classes or does not distinguish the origin, "
-                "use unclassified and state why. classification_parent is derived by the program from the "
+                "use unclassified and state why. "
+                "Mutation-origin scope rules: emit mutation_evidence_scope as per_peptide only when the paper "
+                "explicitly binds a specific mutation to THIS peptide and you cite a row- or sentence-level "
+                "mutation_locator with mutation_evidence_ids and mutation_quote; use group_level when one "
+                "origin sentence covers a set of peptides (for example 'five peptides derived from recurrent "
+                "frameshift mutations') and never split it into per-peptide mappings; use unstated when a "
+                "mutation term appears but no mapping is given. mutation_rationale must explain the scope "
+                "decision. Never reuse classification_quote as the mutation triad to fabricate a mapping. "
+                "classification_parent is derived by the program from the "
                 "leaf class and must not be invented by the model. "
                  "Keep the JSON compact: return only evidence-backed fields present in this block, use short "
                  "quotes and rationales, and do not repeat the same field value more than once. "
@@ -19642,13 +19946,15 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                     "label": "补充肽基本信息",
                     "fields": [
                         "research_use", "study_purpose", "information_confidence", "peptide_variant",
-                        "wild_type_peptide", "source_gene", "source_protein", "antigen_class",
-                        "antigen_description", "original_origin_text", "provisional_class",
+                        "wild_type_peptide", "source_gene", "source_protein", "source_transcript",
+                        "mutation", "mutation_type", "mutation_evidence_scope", "mutation_evidence_ids",
+                        "mutation_locator", "mutation_quote", "mutation_rationale",
+                        "antigen_class", "antigen_description", "original_origin_text", "provisional_class",
                         "classification_basis", "classification_confidence", "classification_locator",
                         "classification_evidence_ids", "classification_quote", "classification_rationale", "field_uncertainty",
                         "mhc_class", "mhc_allele",
                     ],
-                    "instruction": "只补充已有肽实体的基本信息和来源分类。必须复用阶段 1 的 entity_id；没有明确证据的字段不要猜测。分类必须严格遵循五个叶子类的定义：point_mutation 仅限正文明确点突变/SNV/missense/单氨基酸替换；frameshift_mutation 仅限正文明确移码或导致移码的插入缺失；protein_specific_modification 仅限正文明确蛋白特异性翻译后修饰；noncoding_region_encoded 仅限正文明确非编码区、隐匿/替代 ORF、lncRNA 或替代翻译来源；canonical_protein_derived 仅限正文明确经典/野生型蛋白编码区来源。仅写肿瘤抗原、新抗原或肽名称不能分类。每个肽只能提出一个 provisional_class，冲突或证据不足时使用 unclassified，并说明不确定性。分类必须给出 classification_evidence_ids、classification_locator 和 classification_quote。",
+                    "instruction": "只补充已有肽实体的基本信息、突变来源作用域和来源分类。必须复用阶段 1 的 entity_id；没有明确证据的字段不要猜测。突变来源必须写 mutation_evidence_scope：per_peptide 仅限原文把具体突变逐条绑定到本肽，且给出本肽专属的 mutation_evidence_ids/locator/quote/rationale；一组肽共享的来源描述写 group_level，不得拆成逐条对应；有突变词但未说明对应关系写 unstated。分类必须严格遵循五个叶子类的定义：point_mutation 仅限正文明确点突变/SNV/missense/单氨基酸替换；frameshift_mutation 仅限正文明确移码或导致移码的插入缺失；protein_specific_modification 仅限正文明确蛋白特异性翻译后修饰；noncoding_region_encoded 仅限正文明确非编码区、隐匿/替代 ORF、lncRNA 或替代翻译来源；canonical_protein_derived 仅限正文明确经典/野生型蛋白编码区来源。仅写肿瘤抗原、新抗原或肽名称不能分类。每个肽只能提出一个 provisional_class，冲突或证据不足时使用 unclassified，并说明不确定性。分类必须给出 classification_evidence_ids、classification_locator 和 classification_quote。",
                 },
                 {
                     "key": "experiment_results",
@@ -19711,7 +20017,9 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
                         allowed_prior_fields = {
                             "peptide", "peptide_sequence", "peptide_length", "peptide_type",
                             "research_use", "study_purpose", "source_gene", "source_protein",
-                            "source_transcript", "antigen_description", "original_origin_text",
+                            "source_transcript", "mutation", "mutation_type", "mutation_evidence_scope",
+                            "mutation_evidence_ids", "mutation_locator", "mutation_quote",
+                            "mutation_rationale", "antigen_description", "original_origin_text",
                             "provisional_class", "classification_basis", "classification_confidence",
                         }
                         compact_prior: list[dict[str, Any]] = []

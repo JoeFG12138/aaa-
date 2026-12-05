@@ -217,10 +217,19 @@ def _http_request(server: MCPServer, method: str, params: dict[str, Any]) -> dic
 
 def _stdio_request(server: MCPServer, method: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
-        argv = shlex.split(server.command)
+        # POSIX mode treats backslashes as escapes and corrupts Windows paths
+        # (C:\...\python.exe -> C:...python.exe), which also breaks the
+        # executable allow-list below.  Keep backslashes verbatim on Windows
+        # and strip the literal quotes that posix=False preserves.
+        argv = shlex.split(server.command, posix=(os.name != "nt"))
     except ValueError as exc:
         raise ValueError(f"MCP stdio 命令解析失败：{exc}") from exc
-    allowed = {"python": 1, "py": 1, "node": 1, "npx": 1, "uvx": 1}
+    if os.name == "nt":
+        argv = [item[1:-1] if len(item) >= 2 and item[0] == item[-1] == '"' else item
+                for item in argv]
+    allowed = {"python": 1, "python.exe": 1, "py": 1, "py.exe": 1,
+               "node": 1, "node.exe": 1, "npx": 1, "npx.cmd": 1,
+               "uvx": 1, "uvx.exe": 1}
     if not argv or Path(argv[0]).name.lower() not in allowed:
         raise PermissionError("MCP stdio 命令必须使用 python/py/node/npx/uvx 启动")
     env = dict(os.environ)

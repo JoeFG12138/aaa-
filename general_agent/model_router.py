@@ -157,7 +157,12 @@ def extract_usage(raw: Any) -> dict[str, Any]:
     total = _turn_value(usage, "total_tokens")
     if total is None:
         total = (int(input_tokens or 0) + int(output_tokens or 0)) or 0
+    # Responses API uses input_tokens_details; Chat Completions uses
+    # prompt_tokens_details.  Accept both so cached-token reporting does not
+    # silently drop to zero depending on the negotiated protocol.
     details = _turn_value(usage, "input_tokens_details")
+    if details is None:
+        details = _turn_value(usage, "prompt_tokens_details")
     cached = _turn_value(details, "cached_tokens", 0) if details is not None else 0
     try:
         return {

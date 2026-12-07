@@ -1855,10 +1855,19 @@ def _initialize_database_connection() -> sqlite3.Connection:
             payload_json TEXT NOT NULL, evidence_ids TEXT NOT NULL DEFAULT '[]',
             review_status TEXT NOT NULL DEFAULT 'pending', reviewer TEXT,
             review_notes TEXT, reviewed_at TEXT, created_at TEXT NOT NULL,
+            record_status TEXT NOT NULL DEFAULT 'active',
             FOREIGN KEY(run_id) REFERENCES agent_runs(run_id)
         );
         CREATE INDEX IF NOT EXISTS idx_candidate_observations_status ON candidate_observations(review_status);
         CREATE INDEX IF NOT EXISTS idx_candidate_observations_pair ON candidate_observations(pair_key);
+        CREATE TABLE IF NOT EXISTS literature_extraction_attempts (
+            attempt_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, study_id TEXT,
+            run_id TEXT, status TEXT NOT NULL,
+            observation_count INTEGER NOT NULL DEFAULT 0,
+            model TEXT, prompt_version TEXT, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_extraction_attempts_candidate ON literature_extraction_attempts(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_extraction_attempts_status ON literature_extraction_attempts(status);
         CREATE TABLE IF NOT EXISTS score_components (
             entity_id TEXT PRIMARY KEY, run_id TEXT, mode TEXT NOT NULL,
             subject_type TEXT NOT NULL DEFAULT 'observation', observation_id TEXT,
@@ -1990,6 +1999,10 @@ def _initialize_database_connection() -> sqlite3.Connection:
     _ensure_column(conn, "candidate_observations", "mutation_locator", "TEXT")
     _ensure_column(conn, "candidate_observations", "mutation_quote", "TEXT")
     _ensure_column(conn, "candidate_observations", "mutation_rationale", "TEXT")
+    _ensure_column(conn, "candidate_observations", "record_status", "TEXT NOT NULL DEFAULT 'active'")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_candidate_observations_record ON candidate_observations(record_status, study_id)"
+    )
     conn.execute(
         "UPDATE candidate_observations SET extraction_status=CASE "
         "WHEN COALESCE(json_extract(payload_json,'$.peptide_sequence'),json_extract(payload_json,'$.peptide'),'')='' "
@@ -2693,6 +2706,15 @@ MUTATION_EVIDENCE_SCOPES = {"per_peptide", "group_level", "unstated"}
 # "this peptide <- this mutation" claim.  A group_level or unstated origin
 # description must never be counted as a per-peptide mapping, and records
 # extracted before the scope field existed are treated as unscoped.
+# A paper has exactly one EFFECTIVE extraction result.  Reruns replace it:
+# older rows are archived as superseded (never deleted) and stop appearing in
+# the review queue, statistics, funnel and export.  Physical rows are kept for
+# audit so evidence provenance is never lost.
+ACTIVE_RECORD_STATUS = "active"
+SUPERSEDED_RECORD_STATUS = "superseded"
+ACTIVE_RECORD_SQL = "COALESCE(record_status,'active')='active'"
+EXTRACTION_ATTEMPT_TERMINAL_STATUSES = frozenset({"completed", "no_observation"})
+
 MUTATION_MAPPING_ALLOWED_SCOPES = frozenset({"per_peptide"})
 MUTATION_MAPPING_TRIAD_FIELDS = (
     "mutation_evidence_ids", "mutation_locator", "mutation_quote",
@@ -5922,7 +5944,7 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
     IDs.  Published rows are never deleted because they may already be linked
     to a formal observation.
     """
-    clauses = ["data_profile='peptide_observation'"]
+    clauses = ["data_profile='peptide_observation'", ACTIVE_RECORD_SQL]
     params: list[Any] = []
     if str(study_id or "").strip():
         clauses.append("study_id=?")
@@ -6269,10 +6291,14 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
     return candidate_ids
 
 
-def list_candidate_observations(review_status: str = "", study_id: str = "", limit: int = 500) -> list[dict[str, Any]]:
+def list_candidate_observations(review_status: str = "", study_id: str = "", limit: int = 500,
+                                include_superseded: bool = False) -> list[dict[str, Any]]:
+    """Review queue: only the effective (active) extraction result per paper."""
     conn = connect()
     clauses: list[str] = []
     params: list[Any] = []
+    if not include_superseded:
+        clauses.append(ACTIVE_RECORD_SQL)
     if review_status:
         clauses.append("review_status=?")
         params.append(review_status)
@@ -6384,9 +6410,10 @@ def list_mutation_mapping_observations(
     strictly for analyses that assert a per-peptide mutation correspondence.
     """
     table = "observations" if source == "formal" else "candidate_observations"
+    active_clause = "" if source == "formal" else f"AND {ACTIVE_RECORD_SQL} "
     conn = connect()
     rows = conn.execute(
-        f"SELECT * FROM {table} WHERE {MUTATION_MAPPING_SQL_WHERE} "
+        f"SELECT * FROM {table} WHERE {MUTATION_MAPPING_SQL_WHERE} {active_clause}"
         "ORDER BY rowid DESC LIMIT ?",
         (max(1, limit),),
     ).fetchall()
@@ -6427,7 +6454,8 @@ def mutation_mapping_funnel() -> dict[str, Any]:
     breakdown: dict[str, Any] = {}
     for label, table in (("candidate_observations", "candidate_observations"),
                          ("observations", "observations")):
-        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        where = f"WHERE {ACTIVE_RECORD_SQL}" if table == "candidate_observations" else ""
+        rows = conn.execute(f"SELECT * FROM {table} {where}").fetchall()
         counts = {key: 0 for key in MUTATION_MAPPING_EXCLUSIONS}
         for raw in rows:
             row = dict(raw)
@@ -6451,6 +6479,125 @@ def mutation_mapping_funnel() -> dict[str, Any]:
         "eligible_total": sum(item["eligible"] for item in breakdown.values()),
         "excluded_total": sum(item["excluded"] for item in breakdown.values()),
     }
+
+
+def record_extraction_attempt(candidate_id: str, study_id: str = "", run_id: str = "",
+                              status: str = "failed", observation_count: int = 0,
+                              model: str = "", prompt_version: str = "") -> str:
+    """Persist one attempt so a paper is never silently re-queued forever.
+
+    ``no_observation`` is terminal: the paper was processed and simply
+    reported no peptide, which is different from a failed run (retryable).
+    """
+    conn = connect()
+    try:
+        key = str(run_id or "").strip() or f"{candidate_id}|{utc_now()}"
+        attempt_id = stable_id("extraction_attempt", key)
+        conn.execute(
+            "INSERT OR REPLACE INTO literature_extraction_attempts "
+            "(attempt_id,candidate_id,study_id,run_id,status,observation_count,model,prompt_version,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (attempt_id, str(candidate_id or ""), str(study_id or ""), str(run_id or ""),
+             str(status or "failed"), int(observation_count or 0), str(model or ""),
+             str(prompt_version or ""), utc_now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return attempt_id
+
+
+def latest_extraction_attempt(candidate_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM literature_extraction_attempts WHERE candidate_id=? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (str(candidate_id or ""),),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _supersede_study_observations(conn: sqlite3.Connection, study_id: str,
+                                  keep_run_id: str = "",
+                                  protect_published: bool = True) -> dict[str, Any]:
+    rows = conn.execute(
+        "SELECT candidate_id,run_id,review_status FROM candidate_observations "
+        f"WHERE study_id=? AND {ACTIVE_RECORD_SQL}", (str(study_id or ""),),
+    ).fetchall()
+    keep = str(keep_run_id or "").strip()
+    archived: list[str] = []
+    protected: list[str] = []
+    for row in rows:
+        if keep and str(row["run_id"] or "") == keep:
+            continue
+        if protect_published and str(row["review_status"] or "").strip().lower() == "published":
+            protected.append(str(row["candidate_id"]))
+            continue
+        conn.execute(
+            "UPDATE candidate_observations SET record_status=? WHERE candidate_id=?",
+            (SUPERSEDED_RECORD_STATUS, str(row["candidate_id"])),
+        )
+        archived.append(str(row["candidate_id"]))
+    remaining = conn.execute(
+        f"SELECT COUNT(*) FROM candidate_observations WHERE study_id=? AND {ACTIVE_RECORD_SQL}",
+        (str(study_id or ""),),
+    ).fetchone()[0]
+    return {
+        "study_id": str(study_id or ""), "keep_run_id": keep,
+        "archived_count": len(archived), "archived_candidate_ids": archived,
+        "protected_published": protected, "remaining_active": int(remaining),
+    }
+
+
+def supersede_study_observations(study_id: str, keep_run_id: str = "",
+                                 protect_published: bool = True) -> dict[str, Any]:
+    """Replace the effective result of one paper with a newer run.
+
+    Only marks rows; nothing is deleted.  Published rows stay active so a
+    human decision is never silently discarded -- they are returned in the
+    report for explicit migration.
+    """
+    conn = connect()
+    try:
+        report = _supersede_study_observations(conn, study_id, keep_run_id, protect_published)
+        conn.commit()
+    finally:
+        conn.close()
+    return report
+
+
+def restore_archived_observations(candidate_ids: list[str]) -> int:
+    """Undo a specific archival when a rerun failed and must not lose old data."""
+    ids = [str(value) for value in (candidate_ids or []) if str(value).strip()]
+    if not ids:
+        return 0
+    conn = connect()
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        cur = conn.execute(
+            "UPDATE candidate_observations SET record_status=? "
+            f"WHERE candidate_id IN ({placeholders}) AND record_status=?",
+            (ACTIVE_RECORD_STATUS, *ids, SUPERSEDED_RECORD_STATUS),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def mark_candidate_extraction_status(candidate_id: str, status: str) -> None:
+    """Write the queue state back so build_extraction_queue can converge."""
+    conn = connect()
+    try:
+        conn.execute(
+            "UPDATE literature_candidates SET extraction_status=? WHERE candidate_id=?",
+            (str(status or "pending"), str(candidate_id or "")),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def list_candidate_field_proposals(candidate_id: str, limit: int = 500) -> list[dict[str, Any]]:
@@ -6757,6 +6904,9 @@ def review_candidate_observation(candidate_id: str, status: str, reviewer: str =
     if not row:
         conn.close()
         raise KeyError(f"Unknown candidate observation: {candidate_id}")
+    if str(row["record_status"] or ACTIVE_RECORD_STATUS).strip().lower() == SUPERSEDED_RECORD_STATUS:
+        conn.close()
+        raise PermissionError("该观察已被新版抽取替换（superseded），请审核当前生效记录")
     # Published observations are immutable through the review queue.  They
     # remain visible in the history filter, but must not re-enter the
     # confirmation workflow or make the pending count misleading.
@@ -6867,6 +7017,9 @@ def review_candidate_classification(candidate_id: str, confirmed_class: str,
     if not row:
         conn.close()
         raise KeyError(f"Unknown candidate observation: {candidate_id}")
+    if str(row["record_status"] or ACTIVE_RECORD_STATUS).strip().lower() == SUPERSEDED_RECORD_STATUS:
+        conn.close()
+        raise PermissionError("该观察已被新版抽取替换（superseded），请确认当前生效记录")
     if str(row["data_profile"] or "") == "peptide_observation" and _normalise_extraction_status(
         row["extraction_status"], "incomplete",
     ) != "completed":
@@ -6936,6 +7089,9 @@ def publish_candidate_observation(candidate_id: str, actor: str = "gui_user", re
     if not row:
         conn.close()
         raise KeyError(f"Unknown candidate observation: {candidate_id}")
+    if str(row["record_status"] or ACTIVE_RECORD_STATUS).strip().lower() == SUPERSEDED_RECORD_STATUS:
+        conn.close()
+        raise PermissionError("该观察已被新版抽取替换（superseded），不能发布")
     if str(row["data_profile"] or "") == "peptide_observation" and _normalise_extraction_status(
         row["extraction_status"], "incomplete",
     ) != "completed":

@@ -222,6 +222,34 @@ def _already_completed(candidate_id: str) -> bool:
         conn.close()
 
 
+def _already_processed(candidate_id: str) -> bool:
+    """A paper is done when the queue state or the attempt ledger says so.
+
+    ``failed`` / ``paused`` stay retryable; ``completed`` and ``no_observation``
+    are terminal.  The legacy observation check covers records predating the
+    ledger, so historical papers are not silently re-extracted either.
+    """
+    conn = agent_backend.connect()
+    try:
+        row = conn.execute(
+            "SELECT extraction_status FROM literature_candidates WHERE candidate_id=?",
+            (candidate_id,),
+        ).fetchone()
+        state = str((row["extraction_status"] if row else "") or "pending").strip().lower()
+        if state in agent_backend.EXTRACTION_ATTEMPT_TERMINAL_STATUSES:
+            return True
+        attempt = conn.execute(
+            "SELECT 1 FROM literature_extraction_attempts WHERE candidate_id=? "
+            "AND status IN ('completed','no_observation') LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if attempt:
+            return True
+    finally:
+        conn.close()
+    return _already_completed(candidate_id)
+
+
 def main() -> int:
     _configure_console_encoding()
     _load_saved_api_key()
@@ -239,7 +267,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--force", action="store_true",
-        help="rerun extraction even when an earlier completed observation exists",
+        help="replace the paper's effective result with a fresh extraction; older rows are archived, never deleted",
     )
     args = parser.parse_args()
     raw_ids = ",".join(args.candidate_ids).strip() or os.getenv("TCR_PMHC_PAPER_IDS", "").strip()
@@ -276,12 +304,22 @@ def main() -> int:
             summaries.append(summary)
             print("PAPER_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
             continue
-        if not args.force and _already_completed(candidate_id):
+        if not args.force and _already_processed(candidate_id):
             summary = {"candidate_id": candidate_id, "status": "already_completed"}
             summaries.append(summary)
             print("PAPER_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
             continue
         study_id = _ensure_study(metadata)
+        archived_ids: list[str] = []
+        if args.force:
+            archive = agent_backend.supersede_study_observations(study_id)
+            archived_ids = list(archive.get("archived_candidate_ids") or [])
+            if archived_ids or archive.get("protected_published"):
+                print(
+                    f"替换重抽：已归档旧版观察 {len(archived_ids)} 条（不删除）；"
+                    f"保留人工已发布行 {len(archive.get('protected_published') or [])} 条。",
+                    flush=True,
+                )
         print(
             f"\n[{index}/{len(ids)}] {metadata.get('title') or candidate_id} "
             f"· provider={provider} · model={model} · protocol={protocol} · context={chunk_chars} · file={path.name}", flush=True,
@@ -319,6 +357,25 @@ def main() -> int:
                 "error": str(exc)[:1200],
                 "seconds": round(time.monotonic() - started, 1),
             }
+        result_status = str(summary.get("status") or "failed").strip().lower()
+        obs_count = int(summary.get("candidate_observations") or 0)
+        if result_status in {"failed", "paused", "cancelled"}:
+            attempt_status = "failed"
+        elif obs_count > 0:
+            attempt_status = "completed"
+        else:
+            attempt_status = "no_observation"
+        agent_backend.record_extraction_attempt(
+            candidate_id=candidate_id, study_id=study_id,
+            run_id=str(summary.get("run_id") or ""), status=attempt_status,
+            observation_count=obs_count, model=model,
+        )
+        agent_backend.mark_candidate_extraction_status(candidate_id, attempt_status)
+        summary["attempt_status"] = attempt_status
+        if attempt_status != "completed" and archived_ids:
+            restored = agent_backend.restore_archived_observations(archived_ids)
+            summary["restored_archived"] = restored
+            print(f"重跑未产出有效结果，已恢复 {restored} 条旧版观察。", flush=True)
         summaries.append(summary)
         print("PAPER_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
         if summary.get("status") in {"failed", "paused", "cancelled"}:

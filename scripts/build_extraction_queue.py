@@ -122,9 +122,20 @@ def main() -> None:
                    fulltext_status, extraction_status, downloaded_path,
                    metadata_json, selected_for_review
             FROM literature_candidates
-            WHERE extraction_status='pending'
+            WHERE COALESCE(extraction_status,'pending') IN ('pending','failed','paused')
+              AND candidate_id NOT IN (
+                  SELECT candidate_id FROM literature_extraction_attempts
+                  WHERE status IN ('completed','no_observation')
+              )
             """
         ).fetchall()
+        processed_studies = {
+            str(item[0]) for item in conn.execute(
+                "SELECT DISTINCT study_id FROM candidate_observations "
+                "WHERE data_profile='peptide_observation' AND extraction_status='completed' "
+                "AND COALESCE(record_status,'active')='active'"
+            )
+        }
         studies = {}
         for study in conn.execute("SELECT study_id, pmid, doi FROM studies"):
             if study["pmid"]:
@@ -135,6 +146,7 @@ def main() -> None:
         conn.close()
 
     queue: list[dict[str, object]] = []
+    skipped_processed = 0
     for row in rows:
         raw_path = str(row["downloaded_path"] or "")
         if not raw_path:
@@ -146,6 +158,9 @@ def main() -> None:
         pmid = str(row["pmid"] or "")
         doi = str(row["doi"] or "")
         study_id = studies.get(f"PMID:{pmid}") or studies.get(f"DOI:{doi}") or ""
+        if study_id in processed_studies or f"ARCHIVE:{row['candidate_id']}" in processed_studies:
+            skipped_processed += 1
+            continue
         queue.append(
             {
                 "score": score,
@@ -186,6 +201,7 @@ def main() -> None:
         "database": str(DB_PATH),
         "cache_dir": str(CACHE_DIR),
         "pending_with_cached_fulltext": len(queue),
+        "skipped_already_processed": skipped_processed,
         "queued": len(selected),
         "output": str(OUTPUT_PATH),
     }

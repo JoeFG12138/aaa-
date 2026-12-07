@@ -317,6 +317,30 @@ def main() -> int:
             print("PAPER_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
             continue
         study_id = _ensure_study(metadata)
+        if args.force:
+            # A human-published row is final.  Re-extracting would leave two
+            # effective runs for one paper, so require explicit migration.
+            conn = agent_backend.connect()
+            try:
+                published = conn.execute(
+                    "SELECT COUNT(*) FROM candidate_observations "
+                    "WHERE study_id=? AND COALESCE(record_status,'active')='active' "
+                    "AND review_status='published'", (study_id,),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            if published:
+                summary = {
+                    "candidate_id": candidate_id, "study_id": study_id,
+                    "status": "published_protected", "published_rows": int(published),
+                }
+                summaries.append(summary)
+                print(
+                    f"跳过强制重抽：该文献已有 {published} 条人工发布观察，需先做人工迁移。",
+                    flush=True,
+                )
+                print("PAPER_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
+                continue
         archived_ids: list[str] = []
         if args.force:
             archive = agent_backend.supersede_study_observations(study_id)

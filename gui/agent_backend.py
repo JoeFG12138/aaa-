@@ -1981,6 +1981,14 @@ def _initialize_database_connection() -> sqlite3.Connection:
     _ensure_column(conn, "agent_runs", "phase", "TEXT")
     _ensure_column(conn, "agent_runs", "tool_round", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_runs", "requires_approval", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "agent_runs", "study_id", "TEXT")
+    # Historically the batch passed study_id as input_scope.  Give it an
+    # explicit column so a zero-observation run can always be tied to a paper.
+    conn.execute(
+        "UPDATE agent_runs SET study_id=input_scope "
+        "WHERE (study_id IS NULL OR study_id='') "
+        "AND (input_scope LIKE 'ARCHIVE:%' OR input_scope LIKE 'PMID:%' OR input_scope LIKE 'DOI:%')"
+    )
     _ensure_column(conn, "candidate_observations", "data_profile", "TEXT NOT NULL DEFAULT 'tcr_pmhc'")
     _ensure_column(conn, "candidate_observations", "extraction_status", "TEXT NOT NULL DEFAULT 'completed'")
     _ensure_column(conn, "candidate_observations", "provisional_class", "TEXT")
@@ -3305,13 +3313,14 @@ def create_run(task_type: str, mode: str, provider: str, model: str | None,
                input_scope: str, prompt_version: str = "tcr-pmhc-workflow-v1",
                data_profile: str = "", conversation_id: str = "",
                skill_id: str = "tcr_pmhc_workflow", parent_run_id: str = "",
-               phase: str = "intent", requires_approval: bool = False) -> str:
+               phase: str = "intent", requires_approval: bool = False,
+               study_id: str = "") -> str:
     run_id = stable_id("run", f"{task_type}|{mode}|{input_scope}|{time.time_ns()}")
     conn = connect()
     conn.execute(
-        "INSERT INTO agent_runs(run_id,task_type,mode,provider,model,prompt_version,input_scope,status,started_at,data_profile,conversation_id,skill_id,parent_run_id,phase,tool_round,requires_approval) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_runs(run_id,task_type,mode,provider,model,prompt_version,input_scope,status,started_at,data_profile,conversation_id,skill_id,parent_run_id,phase,tool_round,requires_approval,study_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run_id, task_type, mode, provider, model, prompt_version, input_scope, "running", utc_now(), data_profile,
-         conversation_id, skill_id, parent_run_id, phase, 0, int(bool(requires_approval))),
+         conversation_id, skill_id, parent_run_id, phase, 0, int(bool(requires_approval)), str(study_id or "")),
     )
     conn.commit()
     conn.close()
@@ -6596,6 +6605,19 @@ def _supersede_study_observations(conn: sqlite3.Connection, study_id: str,
         f"WHERE study_id=? AND {ACTIVE_RECORD_SQL}", (str(study_id or ""),),
     ).fetchall()
     keep = str(keep_run_id or "").strip()
+    keep_adjusted = ""
+    if protect_published:
+        # A human-published row is the authority for its paper.  Never leave
+        # it beside a second effective run: switch the canonical run to the
+        # published one instead of silently archiving around it.
+        published_runs = sorted({
+            str(row["run_id"] or "") for row in rows
+            if str(row["review_status"] or "").strip().lower() == "published"
+            and str(row["run_id"] or "").strip()
+        })
+        if published_runs and keep not in published_runs:
+            keep = published_runs[-1]
+            keep_adjusted = keep
     archived: list[str] = []
     protected: list[str] = []
     for row in rows:
@@ -6615,6 +6637,7 @@ def _supersede_study_observations(conn: sqlite3.Connection, study_id: str,
     ).fetchone()[0]
     return {
         "study_id": str(study_id or ""), "keep_run_id": keep,
+        "keep_adjusted_to_published": keep_adjusted,
         "archived_count": len(archived), "archived_candidate_ids": archived,
         "protected_published": protected, "remaining_active": int(remaining),
     }
@@ -19706,7 +19729,8 @@ def extract_candidate_fields_from_document(path_or_url: str, study_id: str = "",
             resolved_reference, max_chars=None, cancel_callback=cancel_callback,
         )
         run_id = create_run("extract_candidate_fields", mode, provider_name, model, study_id,
-                            data_profile=profile_key, conversation_id=str(conversation_id or ""))
+                            data_profile=profile_key, conversation_id=str(conversation_id or ""),
+                            study_id=study_id)
     else:
         document = {"source": resolved_reference, "pages": []}
         _emit_agent_event(progress_callback, {

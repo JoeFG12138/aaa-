@@ -51,6 +51,15 @@ def main() -> int:
         check("candidate_observations 有 record_status 列", "record_status" in cols)
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         check("literature_extraction_attempts 台账表存在", "literature_extraction_attempts" in tables)
+        run_cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_runs)")}
+        check("agent_runs 有显式 study_id 列", "study_id" in run_cols)
+        linked_run = ab.create_run(
+            "extract_candidate_fields", "test", "provider", "model", "scope",
+            study_id="TEST:run-link",
+        )
+        linked = conn.execute("SELECT study_id FROM agent_runs WHERE run_id=?", (linked_run,)).fetchone()
+        check("create_run 写入 study_id", bool(linked) and linked[0] == "TEST:run-link",
+              str(linked and linked[0]))
 
         study = "TEST:convergence"
 
@@ -86,27 +95,28 @@ def main() -> int:
         check("fixture 6 行", total_before == 6, f"实际 {total_before}")
 
         outcome = ab.supersede_study_observations(study, "run_new")
-        check("归档旧 run 2 条", outcome["archived_count"] == 2, str(outcome["archived_count"]))
-        check("已发布行被保护", outcome["protected_published"] == ["old1"], str(outcome["protected_published"]))
-        check("生效行 = 新 run 3 条 + 已发布 1 条", outcome["remaining_active"] == 4,
+        check("权威 run 自动切到已发布行", outcome["keep_adjusted_to_published"] == "run_old",
+              str(outcome.get("keep_adjusted_to_published")))
+        check("归档非权威 run 3 条", outcome["archived_count"] == 3, str(outcome["archived_count"]))
+        check("生效行只含已发布 run 3 条", outcome["remaining_active"] == 3,
               str(outcome["remaining_active"]))
         total_after = conn.execute("SELECT COUNT(*) FROM candidate_observations").fetchone()[0]
         check("归档不删除任何物理行", total_after == total_before, f"{total_before} -> {total_after}")
 
         active = ab.list_candidate_observations(study_id=study)
         all_rows = ab.list_candidate_observations(study_id=study, include_superseded=True)
-        check("审核队列默认只含生效行", len(active) == 4, str(len(active)))
+        check("审核队列默认只含生效行", len(active) == 3, str(len(active)))
         check("include_superseded 可查全部", len(all_rows) == 6, str(len(all_rows)))
 
         try:
-            ab.review_candidate_observation("old2", "approved", reviewer="test")
+            ab.review_candidate_observation("new1", "approved", reviewer="test")
             rejected = False
         except PermissionError:
             rejected = True
         check("归档行不能进入审核", rejected)
 
         cohort = ab.list_mutation_mapping_observations()
-        check("逐条映射队列只算生效行", len(cohort) == 1 and cohort[0]["observation_id"] == "new1",
+        check("逐条映射队列只算生效行", len(cohort) == 1 and cohort[0]["observation_id"] == "old3",
               str([item["observation_id"] for item in cohort]))
         funnel = ab.mutation_mapping_funnel()
         eligible = funnel["tables"]["candidate_observations"]["eligible"]
@@ -140,7 +150,7 @@ def main() -> int:
         spec.loader.exec_module(batch)
         check("批量脚本判定已处理", batch._already_processed("TESTCAND"))
 
-        restored = ab.restore_archived_observations(["old2"])
+        restored = ab.restore_archived_observations(["new1"])
         check("失败可精确恢复归档行", restored == 1, str(restored))
 
         # --- regressions found by the 2026-12-07 audit ---

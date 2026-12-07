@@ -5932,7 +5932,9 @@ def train_peptide_origin_classifier() -> dict[str, Any]:
 
 
 def _peptide_candidate_key(value: Any) -> str:
-    return re.sub(r"\\s+", "", str(value or "")).strip().upper()
+    # Strip real whitespace: a doubled escape here matched literal "\\s" and
+    # let "SIIN FEKL" and "SIINFEKL" survive as two candidate rows.
+    return re.sub(r"\s+", "", str(value or "")).strip().upper()
 
 
 def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "") -> dict[str, Any]:
@@ -5941,8 +5943,8 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
     Agent retries intentionally create new run checkpoints, but a retry must
     not create a second review row for the same peptide.  The newest completed
     row is the canonical row; older rows contribute missing fields and evidence
-    IDs.  Published rows are never deleted because they may already be linked
-    to a formal observation.
+    IDs.  Published rows are never touched.  Superseded rows are ARCHIVED, not
+    deleted: physical evidence rows must remain auditable forever.
     """
     clauses = ["data_profile='peptide_observation'", ACTIVE_RECORD_SQL]
     params: list[Any] = []
@@ -5970,7 +5972,7 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
     extraction_rank = {"completed": 2, "incomplete": 1}
     id_map: dict[str, str] = {}
     merged_groups = 0
-    removed_rows = 0
+    archived_rows = 0
     for (_paper, sequence), group in groups.items():
         if len(group) < 2:
             continue
@@ -5990,6 +5992,39 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
         )
         canonical_row, canonical_payload = ranked[0]
         merged_payload = dict(canonical_payload)
+        # A mutation->peptide claim is only valid when scope, evidence ids,
+        # locator and quote all come from the SAME extraction row.  Copy the
+        # whole triad from the first row that has one; never stitch it
+        # together field by field from different rows.
+        mutation_keys = (
+            "mutation_evidence_scope", "mutation_evidence_ids", "mutation_locator",
+            "mutation_quote", "mutation_rationale",
+        )
+
+        def _triad_from_row(source_row: sqlite3.Row) -> dict[str, Any]:
+            try:
+                ids_value = json.loads(str(source_row["mutation_evidence_ids"] or "[]"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                ids_value = []
+            return {
+                "mutation_evidence_scope": str(source_row["mutation_evidence_scope"] or ""),
+                "mutation_evidence_ids": ids_value if isinstance(ids_value, list) else [],
+                "mutation_locator": str(source_row["mutation_locator"] or ""),
+                "mutation_quote": str(source_row["mutation_quote"] or ""),
+                "mutation_rationale": str(source_row["mutation_rationale"] or ""),
+            }
+
+        merged_triad = {key: merged_payload.get(key) for key in mutation_keys}
+        for key, value in _triad_from_row(canonical_row).items():
+            if merged_triad.get(key) in (None, "", [], {}):
+                merged_triad[key] = value
+        if not any(str(merged_triad.get(key) or "").strip() for key in mutation_keys):
+            for source_row, _source_payload in ranked[1:]:
+                triad = _triad_from_row(source_row)
+                if any(str(value or "").strip() for value in triad.values()):
+                    merged_triad = triad
+                    break
+        merged_payload.update(merged_triad)
         evidence_ids: list[str] = []
         for row, payload in ranked:
             try:
@@ -6002,11 +6037,17 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
                     if value and value not in evidence_ids:
                         evidence_ids.append(value)
             for key, value in payload.items():
+                if key in mutation_keys:
+                    continue
                 if key not in merged_payload or merged_payload.get(key) in (None, "", [], {}):
                     if value not in (None, "", [], {}):
                         merged_payload[key] = value
                 elif key.endswith("evidence_ids") and isinstance(value, list) and isinstance(merged_payload.get(key), list):
                     merged_payload[key] = list(dict.fromkeys([*merged_payload[key], *value]))
+        # Normalise the copied triad and write it to the real columns as well:
+        # the mapping queue reads the columns, not the JSON payload.
+        mutation_values = _mutation_evidence_fields(merged_payload)
+        merged_payload.update(mutation_values)
         merged_payload["peptide"] = str(merged_payload.get("peptide") or sequence)
         merged_payload["peptide_sequence"] = str(merged_payload.get("peptide_sequence") or merged_payload["peptide"])
         merged_payload["peptide_key"] = stable_id("peptide", sequence)
@@ -6017,7 +6058,9 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
             "extraction_status=?,provisional_class=?,confirmed_class=?,classification_status=?,"
             "classification_basis=?,classification_confidence=?,classification_evidence_ids=?,"
             "classification_locator=?,classification_quote=?,classification_rationale=?,"
-            "original_origin_text=?,classification_version=? WHERE candidate_id=?",
+            "original_origin_text=?,classification_version=?,"
+            "mutation_evidence_scope=?,mutation_evidence_ids=?,mutation_locator=?,"
+            "mutation_quote=?,mutation_rationale=? WHERE candidate_id=?",
             (
                 str(canonical_row["run_id"] or ""), json.dumps(merged_payload, ensure_ascii=False),
                 json.dumps(evidence_ids, ensure_ascii=False),
@@ -6028,7 +6071,11 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
                 json.dumps(classification.get("classification_evidence_ids") or [], ensure_ascii=False),
                 classification.get("classification_locator"), classification.get("classification_quote"),
                 classification.get("classification_rationale"), classification.get("original_origin_text"),
-                classification.get("classification_version"), canonical_id,
+                classification.get("classification_version"),
+                mutation_values["mutation_evidence_scope"],
+                json.dumps(mutation_values["mutation_evidence_ids"], ensure_ascii=False),
+                mutation_values["mutation_locator"], mutation_values["mutation_quote"],
+                mutation_values["mutation_rationale"], canonical_id,
             ),
         )
         for row, _payload in ranked[1:]:
@@ -6036,8 +6083,11 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
             id_map[duplicate_id] = canonical_id
             if str(row["review_status"] or "").lower() == "published":
                 continue
-            conn.execute("DELETE FROM candidate_observations WHERE candidate_id=?", (duplicate_id,))
-            removed_rows += 1
+            conn.execute(
+                "UPDATE candidate_observations SET record_status=? WHERE candidate_id=?",
+                (SUPERSEDED_RECORD_STATUS, duplicate_id),
+            )
+            archived_rows += 1
         id_map[canonical_id] = canonical_id
         merged_groups += 1
 
@@ -6059,7 +6109,12 @@ def deduplicate_peptide_candidates(conn: sqlite3.Connection, study_id: str = "")
                     "UPDATE literature_processing_state SET candidate_observation_ids=?,updated_at=? WHERE candidate_id=?",
                     (json.dumps(updated, ensure_ascii=False), utc_now(), str(state["candidate_id"])),
                 )
-    return {"merged_groups": merged_groups, "removed_rows": removed_rows, "id_map": id_map}
+    return {
+        "merged_groups": merged_groups,
+        "archived_rows": archived_rows,
+        "removed_rows": archived_rows,  # legacy key; rows are archived, never deleted
+        "id_map": id_map,
+    }
 
 
 def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dict[str, Any]],
@@ -6246,15 +6301,26 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
         pair_key = stable_id("pair", "|".join(pair_values)) if any(pair_values) else ""
         payload["pair_key"] = pair_key
         candidate_id = stable_id("candidate_observation", f"{run_id}|{entity_id}")
+        # INSERT OR REPLACE rebuilds the whole row.  A re-staged run must not
+        # erase a human decision, so carry the review/human fields forward.
+        existing = conn.execute(
+            "SELECT review_status,reviewer,review_notes,reviewed_at,confirmed_class,"
+            "classification_status,record_status FROM candidate_observations WHERE candidate_id=?",
+            (candidate_id,),
+        ).fetchone()
+        human_review = dict(existing) if existing else {}
         classification_values = _classification_fields(payload)
+        for key in ("confirmed_class", "classification_status"):
+            if human_review.get(key):
+                classification_values[key] = human_review[key]
         conn.execute(
             """INSERT OR REPLACE INTO candidate_observations
             (candidate_id,run_id,study_id,data_profile,extraction_status,source_type,source_database,journal,source_reference,pair_key,
              provisional_class,confirmed_class,classification_status,classification_basis,classification_confidence,
              classification_evidence_ids,classification_locator,classification_quote,classification_rationale,
              original_origin_text,classification_version,mutation_evidence_scope,mutation_evidence_ids,mutation_locator,
-             mutation_quote,mutation_rationale,payload_json,evidence_ids,review_status,reviewer,review_notes,reviewed_at,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             mutation_quote,mutation_rationale,payload_json,evidence_ids,review_status,reviewer,review_notes,reviewed_at,record_status,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (candidate_id, run_id, study_id, profile_key, payload["extraction_status"], "literature", "literature", journal,
              source_reference, pair_key, classification_values["provisional_class"], classification_values["confirmed_class"],
              classification_values["classification_status"], classification_values["classification_basis"],
@@ -6264,7 +6330,10 @@ def stage_candidate_observations(run_id: str, study_id: str, proposals: list[dic
              classification_values["classification_version"], payload["mutation_evidence_scope"],
              json.dumps(payload["mutation_evidence_ids"], ensure_ascii=False), payload["mutation_locator"],
              payload["mutation_quote"], payload["mutation_rationale"], json.dumps(payload, ensure_ascii=False),
-             json.dumps(evidence_ids, ensure_ascii=False), "pending", "", "", None, utc_now()),
+             json.dumps(evidence_ids, ensure_ascii=False),
+             human_review.get("review_status") or "pending", human_review.get("reviewer") or "",
+             human_review.get("review_notes") or "", human_review.get("reviewed_at"),
+             human_review.get("record_status") or ACTIVE_RECORD_STATUS, utc_now()),
         )
         _register_peptide_observation_entity(conn, payload, candidate_id, run_id)
         # Keep the normalized peptide identity in the staged payload shown to
@@ -6568,8 +6637,13 @@ def supersede_study_observations(study_id: str, keep_run_id: str = "",
     return report
 
 
-def restore_archived_observations(candidate_ids: list[str]) -> int:
-    """Undo a specific archival when a rerun failed and must not lose old data."""
+def restore_archived_observations(candidate_ids: list[str], study_id: str = "") -> int:
+    """Undo a specific archival when a rerun failed and must not lose old data.
+
+    ``study_id`` matters when the failed run already staged a few rows: those
+    rows must be archived as part of the rollback, otherwise one paper ends up
+    with two effective runs again.
+    """
     ids = [str(value) for value in (candidate_ids or []) if str(value).strip()]
     if not ids:
         return 0
@@ -6581,8 +6655,17 @@ def restore_archived_observations(candidate_ids: list[str]) -> int:
             f"WHERE candidate_id IN ({placeholders}) AND record_status=?",
             (ACTIVE_RECORD_STATUS, *ids, SUPERSEDED_RECORD_STATUS),
         )
+        restored = int(cur.rowcount or 0)
+        if str(study_id or "").strip():
+            conn.execute(
+                "UPDATE candidate_observations SET record_status=? "
+                f"WHERE study_id=? AND {ACTIVE_RECORD_SQL} "
+                f"AND candidate_id NOT IN ({placeholders}) "
+                "AND COALESCE(review_status,'')<>'published'",
+                (SUPERSEDED_RECORD_STATUS, str(study_id), *ids),
+            )
         conn.commit()
-        return int(cur.rowcount or 0)
+        return restored
     finally:
         conn.close()
 

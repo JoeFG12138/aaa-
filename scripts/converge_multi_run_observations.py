@@ -34,6 +34,10 @@ REPORT_PATH = REPO / "data" / "inventory" / f"multi_run_convergence_{datetime.no
 def _run_scores(conn, study_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT run_id, COUNT(*) AS n, "
+        "SUM(CASE WHEN COALESCE(mutation_evidence_scope,'')='per_peptide' "
+        "AND COALESCE(mutation_evidence_ids,'') NOT IN ('','[]') "
+        "AND TRIM(COALESCE(mutation_locator,''))<>'' "
+        "AND TRIM(COALESCE(mutation_quote,''))<>'' THEN 1 ELSE 0 END) AS mapping_ready, "
         "SUM(CASE WHEN COALESCE(mutation_evidence_scope,'')<>'' THEN 1 ELSE 0 END) AS scoped, "
         "SUM(CASE WHEN COALESCE(provisional_class,'')<>'' THEN 1 ELSE 0 END) AS classified, "
         "SUM(CASE WHEN review_status IN ('approved','published') THEN 1 ELSE 0 END) AS human, "
@@ -44,12 +48,14 @@ def _run_scores(conn, study_id: str) -> list[dict]:
         (study_id,),
     ).fetchall()
     scores = [dict(row) for row in rows]
-    # Field completeness beats recency: the newest rerun can legitimately be
-    # worse (e.g. all classifications empty), so "newest" alone must not win.
+    # Human decisions win; then a real per-peptide mapping (NOT a pile of
+    # group_level rows, which must never be upgraded to a mapping);
+    # then classification coverage; recency is only a tie-breaker because
+    # the newest rerun can legitimately be worse.
     scores.sort(
         key=lambda item: (
-            int(item["scoped"] or 0), int(item["classified"] or 0),
-            int(item["human"] or 0), str(item["latest"] or ""),
+            int(item["human"] or 0), int(item["mapping_ready"] or 0),
+            int(item["classified"] or 0), str(item["latest"] or ""),
         ),
         reverse=True,
     )
@@ -125,8 +131,9 @@ def main() -> int:
         )
         for score in entry["run_scores"][:6]:
             print(
-                f"      {score['run_id']}  n={score['n']:2} scoped={score['scoped']:2} "
-                f"classified={score['classified']:2} human={score['human']} latest={score['latest']}"
+                f"      {score['run_id']}  n={score['n']:2} mapping={score['mapping_ready']:2} "
+                f"scoped={score['scoped']:2} classified={score['classified']:2} "
+                f"human={score['human']} latest={score['latest']}"
             )
     print(f"归档合计: {report['totals']['archived']}；保留已发布行: {report['totals']['protected_published']}")
     print(f"报告: {REPORT_PATH}")

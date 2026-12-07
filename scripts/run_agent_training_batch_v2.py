@@ -214,6 +214,7 @@ def _already_completed(candidate_id: str) -> bool:
         return bool(conn.execute(
             "SELECT 1 FROM candidate_observations c JOIN agent_runs r ON r.run_id=c.run_id "
             "WHERE c.study_id=? AND c.data_profile='peptide_observation' "
+            "AND COALESCE(c.record_status,'active')='active' "
             "AND c.extraction_status='completed' AND r.status='completed' "
             "AND lower(coalesce(r.model,'')) NOT IN ('test-model','test','mock','fixture','fake') LIMIT 1",
             (study_id,),
@@ -238,13 +239,19 @@ def _already_processed(candidate_id: str) -> bool:
         state = str((row["extraction_status"] if row else "") or "pending").strip().lower()
         if state in agent_backend.EXTRACTION_ATTEMPT_TERMINAL_STATUSES:
             return True
+        # Only the LATEST attempt decides: a failed --force rerun must stay
+        # retryable even if an older completed attempt still exists.
         attempt = conn.execute(
-            "SELECT 1 FROM literature_extraction_attempts WHERE candidate_id=? "
-            "AND status IN ('completed','no_observation') LIMIT 1",
-            (candidate_id,),
+            "SELECT status FROM literature_extraction_attempts WHERE candidate_id=? "
+            "ORDER BY rowid DESC LIMIT 1", (candidate_id,),
         ).fetchone()
-        if attempt:
+        if attempt and str(attempt["status"] or "").strip().lower() in agent_backend.EXTRACTION_ATTEMPT_TERMINAL_STATUSES:
             return True
+        # An explicit failed/paused state is authoritative.  Otherwise the
+        # legacy observation check below would "resurrect" a failed rerun
+        # simply because its archived rows were restored for rollback.
+        if state in {"failed", "paused"}:
+            return False
     finally:
         conn.close()
     return _already_completed(candidate_id)
@@ -373,7 +380,7 @@ def main() -> int:
         agent_backend.mark_candidate_extraction_status(candidate_id, attempt_status)
         summary["attempt_status"] = attempt_status
         if attempt_status != "completed" and archived_ids:
-            restored = agent_backend.restore_archived_observations(archived_ids)
+            restored = agent_backend.restore_archived_observations(archived_ids, study_id=study_id)
             summary["restored_archived"] = restored
             print(f"重跑未产出有效结果，已恢复 {restored} 条旧版观察。", flush=True)
         summaries.append(summary)

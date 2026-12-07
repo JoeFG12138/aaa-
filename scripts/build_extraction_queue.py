@@ -124,8 +124,12 @@ def main() -> None:
             FROM literature_candidates
             WHERE COALESCE(extraction_status,'pending') IN ('pending','failed','paused')
               AND candidate_id NOT IN (
-                  SELECT candidate_id FROM literature_extraction_attempts
-                  WHERE status IN ('completed','no_observation')
+                  SELECT a.candidate_id FROM literature_extraction_attempts a
+                  WHERE a.status IN ('completed','no_observation')
+                    AND a.rowid = (
+                        SELECT MAX(b.rowid) FROM literature_extraction_attempts b
+                        WHERE b.candidate_id = a.candidate_id
+                    )
               )
             """
         ).fetchall()

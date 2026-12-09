@@ -14662,6 +14662,73 @@ class MainWindow(QMainWindow):
         self.pair_page.search()
 
 
+def _bring_existing_workbench_to_front():
+    """Activate an already-running workbench window instead of showing a dead-end warning."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        title = "肿瘤抗原肽数据库智能工作台"
+        found = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _on_window(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                buffer = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buffer, 256)
+                if title in buffer.value:
+                    found.append(hwnd)
+                    return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_on_window), 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def _show_startup_notice(app):
+    """A frameless 'loading' card so a slow first launch never looks like a crash."""
+    notice = QWidget(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+    notice.setWindowTitle("启动中")
+    notice.setFixedSize(500, 160)
+    notice.setStyleSheet(
+        "QWidget { background: #f7faf8; border: 2px solid #1f4b39; }"
+        "QLabel#startupTitle { color: #1f4b39; font-size: 14pt; font-weight: 700; }"
+        "QLabel#startupBody { color: #51645a; font-size: 10pt; }"
+    )
+    layout = QVBoxLayout(notice)
+    layout.setContentsMargins(24, 18, 24, 18)
+    layout.setSpacing(10)
+    title_label = QLabel("肿瘤抗原肽数据库智能工作台")
+    title_label.setObjectName("startupTitle")
+    title_label.setAlignment(Qt.AlignCenter)
+    body_label = QLabel("正在加载数据库与模型，首次启动约需 10~20 秒，请稍候…")
+    body_label.setObjectName("startupBody")
+    body_label.setAlignment(Qt.AlignCenter)
+    body_label.setWordWrap(True)
+    progress = QProgressBar()
+    progress.setRange(0, 0)  # busy indicator
+    progress.setTextVisible(False)
+    layout.addStretch(1)
+    layout.addWidget(title_label)
+    layout.addWidget(body_label)
+    layout.addWidget(progress)
+    layout.addStretch(1)
+    notice.show()
+    app.processEvents()
+    return notice
+
+
 def main():
     # Make the native process and Qt agree about the coordinate system before
     # any widgets are created. Without this, Windows can scale the sidebar and
@@ -14710,6 +14777,7 @@ def main():
 
     sys.excepthook = handle_uncaught_exception
     app = QApplication(sys.argv)
+    startup_notice = _show_startup_notice(app)
     # Use one lock shared by source runs and every packaged output folder.
     # Without this, launching a newer EXE while an older window is hidden can
     # leave two processes writing different copies of the SQLite database and
@@ -14719,11 +14787,16 @@ def main():
     instance_lock = QLockFile(str(lock_root / "workbench.lock"))
     instance_lock.setStaleLockTime(15000)
     if not instance_lock.tryLock(250):
+        startup_notice.close()
+        if _bring_existing_workbench_to_front():
+            # The existing window is now focused; silently quit the duplicate.
+            return 0
         QMessageBox.warning(
             None,
             "软件已在运行",
-            "检测到另一个肿瘤抗原肽数据库工作台实例仍在运行。\n\n"
-            "请切换到已打开的窗口，或在任务管理器结束残留进程后再启动。",
+            "检测到另一个工作台实例，但没能自动切换到它的窗口。\n\n"
+            "请到任务栏找已打开的窗口；若确实没有，请在任务管理器结束残留的 "
+            "python.exe 后重试。",
         )
         return 1
     app._tcr_pmhc_instance_lock = instance_lock
@@ -14934,6 +15007,7 @@ def main():
         """
     )
     window = MainWindow()
+    startup_notice.close()
     window.show()
     sys.exit(app.exec_())
 

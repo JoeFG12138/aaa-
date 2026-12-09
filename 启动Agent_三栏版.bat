@@ -18,11 +18,15 @@ echo Code   : %TCR_PMHC_ROOT%
 echo Data   : %TCR_PMHC_DATA_ROOT%
 echo.
 echo Saved API key, model and all 11 function pages are preserved.
+echo [Starting] Loading DB and model. A green "loading" card will appear first;
+echo           the main window usually shows within 10-20 seconds.
+echo [Note]    If another workbench is already open, this window will simply
+echo           bring that one to the front and close (no duplicate instance).
 echo ============================================================
 echo.
 
 "%PY%" "tcr_pmhc_desktop_v3.py"
 
 echo.
-echo Workbench stopped.
+echo Workbench stopped (exit code %ERRORLEVEL%).
 pause

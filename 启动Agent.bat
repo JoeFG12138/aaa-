@@ -23,10 +23,12 @@ echo Python : %PY%
 echo Code   : %TCR_PMHC_ROOT%
 echo Data   : %TCR_PMHC_DATA_ROOT%
 echo.
-echo The native desktop window will open shortly.
-echo Saved API key, model and settings are loaded automatically.
-echo Enter=send  Shift+Enter=newline  Esc=stop  Ctrl+N=new chat.
-echo Keep this window open while using the workbench.
+echo [Starting] Loading DB and model. A green "loading" card will appear first;
+echo           the main window usually shows within 10-20 seconds.
+echo [Note]    If another workbench is already open, this window will simply
+echo           bring that one to the front and close (no duplicate instance).
+echo [Keys]    Enter=send  Shift+Enter=newline  Esc=stop  Ctrl+N=new chat.
+echo Keep this console open while using the workbench.
 echo Close the desktop window (or this console) to stop the app.
 echo ============================================================
 echo.
@@ -34,5 +36,5 @@ echo.
 "%PY%" "tcr_pmhc_desktop_v3.py"
 
 echo.
-echo Workbench stopped.
+echo Workbench stopped (exit code %ERRORLEVEL%).
 pause

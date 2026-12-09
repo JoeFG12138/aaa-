@@ -60,7 +60,12 @@ check("per_peptide without triad downgraded", ab._mutation_evidence_fields({
     "mutation_evidence_scope": "per_peptide",
 })["mutation_evidence_scope"] == "unstated")
 
-source = (GUI / "agent_backend.py").read_text(encoding="utf-8")
+# The backend was split into dependency-ordered modules; prompts now live in
+# one of the ab_*.py modules rather than necessarily in the facade itself.
+source = "\n".join(
+    path.read_text(encoding="utf-8")
+    for path in [GUI / "agent_backend.py", *sorted(GUI.glob("ab_*.py"))]
+)
 for marker in ("mutation_evidence_scope", "group_level", "per_peptide", "unstated"):
     check(f"prompt/source mentions {marker}", marker in source)
 

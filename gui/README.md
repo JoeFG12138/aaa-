@@ -1,14 +1,14 @@
 # 肿瘤肽数据库 GUI 后端
 
-当前推荐使用原生 PyQt5 桌面版，不打开浏览器，也不需要通过 Streamlit CLI 启动。正式入口已同步到最新 Agent Harness 构建（含可立即释放的停止任务修复）：
+当前推荐使用原生 PyQt5 桌面版，不打开浏览器，也不需要通过 Streamlit CLI 启动。唯一受支持的启动方式是仓库根目录的：
 
-```powershell
-dist\TCR_pMHC_Workbench\TCR_pMHC_Workbench_fixed_stages.exe
+```text
+启动Agent.bat          （三栏会话版：启动Agent_三栏版.bat）
 ```
 
-请先关闭旧的工作台进程，再从上面的入口启动。旧进程不会加载新版本的三阶段论文抽取；同一台电脑只允许一个工作台实例运行。原 `TCR_pMHC_Workbench.exe` 保留不变。
+脚本会自动探测带 PyQt5 / pandas / openai 的 Python（可用 `TCR_PMHC_PYTHON` 环境变量指定解释器）。首次启动需加载数据库与模型，约 10~20 秒，先显示加载卡片再进入主窗口。同一台电脑只允许一个实例：重复启动会自动把已开窗口切到前台。源码入口为根目录的 `tcr_pmhc_desktop_v3.py`；`tcr_pmhc_app.py` 是历史 Streamlit 版本，保留兼容，不是当前入口。
 
-源码运行入口为 `desktop\tcr_pmhc_desktop.py`。本目录中的 `tcr_pmhc_app.py` 是历史 Streamlit 版本，保留用于兼容旧流程，不是当前 EXE 的启动入口。
+数据库外键约束默认关闭：库中存在设计内的软引用（`DOI:`/`PMID:`/`LOCAL:` study id、TEST/DEBUG 历史行、种子数据 search id）。如需在干净库上启用，先运行 `python scripts/audit_foreign_keys.py` 确认无真实孤儿，再设置 `TCR_PMHC_ENFORCE_FOREIGN_KEYS=1`。注意：部分离线回归脚本故意插入悬空 fixture，需在外键关闭模式下运行。
 
 分发时保持以下结构：
 

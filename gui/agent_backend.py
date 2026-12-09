@@ -1553,6 +1553,10 @@ def _initialize_database_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    # See connect(): enforcement is opt-in because legacy soft references have
+    # no parent row.  Apply the same policy to the schema-init connection.
+    if str(os.getenv("TCR_PMHC_ENFORCE_FOREIGN_KEYS", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+        conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
@@ -2140,6 +2144,15 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    # Foreign-key enforcement is opt-in.  Legacy rows intentionally use soft
+    # references (DOI:/PMID:/LOCAL: study ids, TEST/DEBUG run ids, seeded
+    # search ids) that have no parent row; enabling enforcement unconditionally
+    # would make save_evidence() and the extraction flow fail on those ids.
+    # Clean/new databases can opt in with TCR_PMHC_ENFORCE_FOREIGN_KEYS=1 after
+    # running scripts/audit_foreign_keys.py.  Keep the first (schema-init)
+    # connection consistent with later ones.
+    if str(os.getenv("TCR_PMHC_ENFORCE_FOREIGN_KEYS", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+        conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 

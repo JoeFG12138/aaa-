@@ -21,6 +21,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -792,6 +793,31 @@ def literature_data_profile(profile: str | None) -> dict[str, Any]:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _backend_log_path() -> Path:
+    path = DATA_ROOT / "data" / "logs" / "backend_errors.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def _log_swallowed(context: str, exc: BaseException) -> None:
+    """Record an intentionally swallowed backend failure for later diagnosis.
+
+    Logging must never itself raise: these call sites are reached precisely
+    when the surrounding operation has already failed.
+    """
+    try:
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        entry = f"\n[{stamp}] {context}\n{detail}"
+        with _backend_log_path().open("a", encoding="utf-8") as handle:
+            handle.write(entry)
+    except Exception:
+        pass
 
 
 def stable_id(prefix: str, value: str) -> str:
@@ -3612,8 +3638,8 @@ def _emit_agent_event(progress_callback, event: dict[str, Any] | None) -> None:
             event_id = save_runtime_event(run_id, payload)
             payload.setdefault("event_id", event_id)
             payload.setdefault("item_id", event_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_swallowed(f"_emit_agent_event: save_runtime_event failed for run {run_id}", exc)
         # Single-paper extraction is represented in the task queue as well as
         # in agent_runs. Inner Runtime events must update its live stage, but
         # only the outer paper workflow may mark the task completed.
@@ -3806,7 +3832,8 @@ def save_execution_plan(plan_run_id: str, instruction: str, route: dict[str, Any
         conn.close()
     try:
         save_plan_steps(plan_id, plan)
-    except Exception:
+    except Exception as exc:
+        _log_swallowed(f"save_execution_plan: step persistence failed for {plan_id}", exc)
         # The plan row and its step rows are a single recoverable artifact.
         # If step persistence fails after the parent commit, remove the
         # partial artifact so recovery cannot discover an executable plan
@@ -8641,7 +8668,10 @@ def count_local_records(dataset: str, query: str = "", source: str = "",
         idx_conn = None
         try:
             idx_conn = _ensure_master_record_index()
-        except Exception:
+        except Exception as exc:
+            # Fall back to a CSV scan so the browser stays usable; record why
+            # the fast index was unavailable instead of failing silently.
+            _log_swallowed("count_local_records: master index unavailable, falling back to CSV", exc)
             idx_conn = None
         if idx_conn is not None:
             try:
@@ -10451,8 +10481,8 @@ def harvest_literature(query: str, sources: list[str] | None = None,
         if candidate_key:
             try:
                 suggest_literature_labels(candidate_key, label_source="metadata_rule")
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_swallowed(f"harvest_literature: metadata label failed for {candidate_key}", exc)
     result = {"search_id": search_id, "query": query, "sources": selected,
               "source_record_count": source_record_count,
               "discovered_count": len(candidates), "new_count": new_count,
@@ -12514,8 +12544,8 @@ def extract_literature_candidates(search_id: str, mode: str = "candidate",
                     result.get("evidence", []), label_source="fulltext_rule",
                     downloaded=bool(downloaded_path),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_swallowed(f"extract_literature_candidates: fulltext label failed for {candidate_key}", exc)
             run_id = str(result.get("run_id") or "")
             proposal_ids = result.get("proposal_ids", []) if isinstance(result.get("proposal_ids"), list) else []
             new_label_proposal_ids = result.get("new_label_proposal_ids", []) if isinstance(result.get("new_label_proposal_ids"), list) else []
